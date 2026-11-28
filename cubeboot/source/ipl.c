@@ -23,7 +23,6 @@
 
 extern GXRModeObj *rmode;
 extern void *xfb;
-extern GXRModeObj *loader_interlaced_mode;
 
 #define IPL_ROM_FONT_SJIS	0x1AFF00
 #define DECRYPT_START		0x100
@@ -100,11 +99,10 @@ void post_ipl_loaded() {
         VIDEO_Configure(rmode);
         VIDEO_SetNextFramebuffer(xfb);
         VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-        VIDEO_SetBlack(FALSE); // picture on, like the loader's own setup in main.c
+        VIDEO_SetBlack(TRUE); // stays blanked, like the loader's own setup in main.c
         VIDEO_Flush();
         VIDEO_WaitVSync();
         if(rmode->viTVMode&VI_NON_INTERLACE) VIDEO_WaitVSync();
-        loader_interlaced_mode = rmode; // this IPL's mode now (see main.c)
     }
 }
 

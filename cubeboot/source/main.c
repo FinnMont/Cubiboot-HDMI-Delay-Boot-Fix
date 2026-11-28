@@ -59,26 +59,6 @@ extern const void _end;
 void *xfb;
 GXRModeObj *rmode;
 
-// The loader's picture runs at 60 Hz on a PAL console with a digital or component cable:
-// 480i at 60 Hz (EURGB60, the mode PAL games use for 60 Hz) instead of the usual 50 Hz.
-// With force_progressive the boot animation and the preboot hold run in 480p at 60 Hz, so
-// the TV then only has to go from 480i to 480p at the start of the hold, not from 50 Hz to
-// 60 Hz as well. It stays interlaced because the IPL has to be handed interlaced video --
-// it can't start from 480p. Once config.ini is read, a console without force_progressive
-// goes back to its normal 50 Hz picture, which is what its IPL will use.
-GXRModeObj *loader_interlaced_mode; // the mode the IPL will use when not progressive
-
-void loader_set_video(GXRModeObj *mode) {
-    rmode = mode;
-    VIDEO_Configure(rmode);
-    VIDEO_SetNextFramebuffer(xfb);
-    VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-    VIDEO_SetBlack(FALSE);
-    VIDEO_Flush();
-    VIDEO_WaitVSync();
-    VIDEO_WaitVSync();
-}
-
 // this will be used during system init
 void *__attribute__((used)) __myArena1Hi = (void*)BS2_BASE_ADDR;
 
@@ -134,10 +114,6 @@ int main(int argc, char **argv) {
             rmode = &TVEurgb60Hz480IntDf;
             break;
     }
-    loader_interlaced_mode = rmode;
-    if (tvmode == VI_PAL && VIDEO_HaveComponentCable()) {
-        rmode = &TVEurgb60Hz480IntDf; // see loader_interlaced_mode
-    }
     xfb = MEM_K0_TO_K1(ROUND_UP_1K(get_symbol_value(symshdr, syment, symstringdata, "_patches_end"))); // above patches, below stack
 #ifdef CONSOLE_ENABLE
 	console_init(xfb,20,20,rmode->fbWidth,rmode->xfbHeight,rmode->fbWidth*VI_DISPLAY_PIX_SZ);
@@ -145,10 +121,11 @@ int main(int argc, char **argv) {
 	VIDEO_Configure(rmode);
 	VIDEO_SetNextFramebuffer(xfb);
     VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-	// Show the (black) picture while the loader works. It costs a brief flash on an HDMI
-	// adapter, but keeping it blanked made some TVs unmute late on a cold start, cutting
-	// off the start of the boot animation's sound even with preboot_sound_ticks.
-	VIDEO_SetBlack(FALSE);
+	// Keep the screen blanked: the loader shows nothing, and a picture here would only
+	// make a TV / HDMI adapter lock on and then lose the signal again when the IPL resets
+	// the video a moment later. Error and crash screens switch the picture on themselves
+	// (see halt.c).
+	VIDEO_SetBlack(TRUE);
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
     if (rmode->viTVMode & VI_NON_INTERLACE) {
@@ -218,14 +195,6 @@ int main(int argc, char **argv) {
     if (current_bios->version == IPL_NTSC_10) {
         settings.progressive_enabled = FALSE;
     }
-
-#ifdef VIDEO_ENABLE
-    // Without force_progressive, back to the picture the IPL will use (see
-    // loader_interlaced_mode).
-    if (!settings.progressive_enabled && rmode != loader_interlaced_mode) {
-        loader_set_video(loader_interlaced_mode);
-    }
-#endif
 
 //// elf world pt2
 
