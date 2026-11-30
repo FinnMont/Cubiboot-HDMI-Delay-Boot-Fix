@@ -199,13 +199,20 @@ static void keep_picture_stop(void) {
 // (keepon_undo_vertical) is too late. So before the IPL's main runs, find VIInit in the
 // IPL's code and switch those writes off (nop). VIInit is found by what it must do: call
 // __OSSetInterruptHandler with the VI interrupt (li r3,24 just before the bl); its start
-// is the nearest mflr r0 before that, with no blr in between. Inside it, the writes are
-// sth to 0xCC002000 + 0x0 (VTR), 0xC/0xE (PSB/PRB odd) and 0x10/0x12 (PSB/PRB even) --
-// the SDK addresses the VI registers at their fixed location, so these show up as sth
-// with 0x2000-based displacements. If anything doesn't match exactly, nothing is changed.
+// is the nearest mflr r0 before that, with no blr in between.
+//
+// Inside it, the stores to the VI are found by following which registers hold the VI's
+// address: lis rX,0xCC00 (then 0x2000-based displacements), that plus 0x2000 (addi/ori,
+// or a word loaded from the IPL's small data areas holding 0xCC002000), then small
+// displacements. A register stops counting as soon as anything else could have written
+// it (any other instruction naming it as a destination, or a call for the volatile ones).
+// sth to VTR (0x0), PSB/PRB odd (0xC/0xE) and PSB/PRB even (0x10/0x12) are switched off.
+// If anything doesn't match, nothing is changed.
+//
 // Returns what it found, for diag_stage 39: bit 0 the handler install, bit 1 VIInit's
 // start, bits 2-6 which of VTR, PSB odd, PRB odd, PSB even, PRB even it switched off,
-// bit 7 other VI writes in VIInit (left alone).
+// bit 7 a register holding the VI's address, bit 8 other stores to the VI (left alone),
+// bit 9 a store to the display configuration (DCR) among them.
 extern void *(*__OSSetInterruptHandler)(s16 interrupt, void *handler);
 __attribute_data__ static u32 keepon_viinit_report = 0;
 
@@ -241,20 +248,70 @@ static u32 keepon_patch_viinit(void) {
     if (start == NULL) return report;
     report |= 1u << 1;
 
-    static const u16 vertical[5] = { 0x2000, 0x200c, 0x200e, 0x2010, 0x2012 };
+    u32 r2, r13;
+    asm volatile("mr %0,2" : "=r"(r2));
+    asm volatile("mr %0,13" : "=r"(r13));
+
+    u32 hi = 0;   // registers holding 0xCC000000
+    u32 base = 0; // registers holding 0xCC002000
+    static const u16 vertical[5] = { 0x0, 0xc, 0xe, 0x10, 0x12 };
     for (u32 *p = start; p < site; p++) {
         u32 ins = *p;
-        if ((ins >> 26) != 44) continue; // sth
-        u16 d = ins & 0xffff;
-        bool hit = false;
-        for (int j = 0; j < 5; j++) {
-            if (d == vertical[j]) {
-                keepon_patch_word(p, 0x60000000); // nop
-                report |= 1u << (2 + j);
-                hit = true;
-            }
+        u32 op = ins >> 26;
+        u32 rd = (ins >> 21) & 31, ra = (ins >> 16) & 31;
+        u32 uimm = ins & 0xffff;
+        s32 simm = (s16)uimm;
+
+        if (op == 15 && ra == 0 && uimm == 0xcc00) { // lis rd, 0xCC00
+            hi |= 1u << rd; base &= ~(1u << rd); report |= 1u << 7; continue;
         }
-        if (!hit && d >= 0x2000 && d < 0x2080) report |= 1u << 7;
+        if (op == 14 && ra != 0 && (hi & (1u << ra)) && uimm == 0x2000) { // addi rd, ra, 0x2000
+            u32 was_hi = hi & (1u << ra);
+            hi &= ~(1u << rd); base |= 1u << rd; if (rd != ra && was_hi) hi |= 1u << ra;
+            report |= 1u << 7; continue;
+        }
+        if (op == 24 && (hi & (1u << rd)) && uimm == 0x2000) { // ori ra, rs(=rd field), 0x2000
+            hi &= ~(1u << ra); base |= 1u << ra; report |= 1u << 7; continue;
+        }
+        if (op == 32 && (ra == 13 || ra == 2)) { // lwz rd, d(r13/r2): a pointer to the VI?
+            u32 v = *(u32*)((ra == 13 ? r13 : r2) + simm);
+            hi &= ~(1u << rd); base &= ~(1u << rd);
+            if (v == 0xcc002000) { base |= 1u << rd; report |= 1u << 7; }
+            else if (v == 0xcc000000) { hi |= 1u << rd; report |= 1u << 7; }
+            continue;
+        }
+        if (op == 44 || op == 45) { // sth / sthu rd(=rs), d(ra)
+            s32 reg = -1;
+            if (base & (1u << ra)) reg = simm;
+            else if (hi & (1u << ra)) reg = simm - 0x2000;
+            if (reg >= 0 && reg < 0x80) {
+                bool hit = false;
+                for (int j = 0; j < 5; j++) {
+                    if (reg == vertical[j] && op == 44) {
+                        keepon_patch_word(p, 0x60000000); // nop
+                        report |= 1u << (2 + j);
+                        hit = true;
+                    }
+                }
+                if (!hit) report |= 1u << 8;
+                if (reg == 0x2) report |= 1u << 9;
+            }
+            if (op == 45) { hi &= ~(1u << ra); base &= ~(1u << ra); }
+            continue;
+        }
+
+        // anything else that could write a register: forget it
+        if (op == 18 && (ins & 1)) { hi &= ~0x1ff9u; base &= ~0x1ff9u; continue; } // bl: r0, r3-r12
+        if (op == 31) { hi &= ~((1u << rd) | (1u << ra)); base &= ~((1u << rd) | (1u << ra)); continue; }
+        if (op == 20 || op == 21 || op == 23 || (op >= 24 && op <= 29)) { // rotates, logical immediates: write ra
+            hi &= ~(1u << ra); base &= ~(1u << ra); continue;
+        }
+        if (op == 33 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 47) {
+            hi &= ~(1u << ra); base &= ~(1u << ra); // update forms write ra
+        }
+        if ((op >= 7 && op <= 15) || (op >= 32 && op <= 35) || (op >= 40 && op <= 43) || op == 46) {
+            hi &= ~(1u << rd); base &= ~(1u << rd); // loads, arithmetic immediates write rd
+        }
     }
     return report;
 }
