@@ -104,6 +104,14 @@ static const u8 diag_vi_group_regs[] = {
 };
 __attribute_data__ static u32 diag_seen_vi_write = 0;
 
+// 36: what changed in the VI between get_tvmode and the IPL installing its VI handler (the
+// stretch where the TV loses the signal), as ten stripes: the eight register groups above,
+// then 9 = the IPL had already installed an audio interrupt handler by then, 10 = the VI
+// is now interlaced (red = yes).
+__attribute_data__ static u16 diag_tvmode_regs[32];
+__attribute_data__ static u32 diag_tvmode_seen = 0;
+__attribute_data__ static u32 diag_audio_handler_seen = 0;
+
 static void diag_vi_snapshot(u16 *regs) {
     vu16 *vi = (vu16*)0xCC002000;
     for (u32 g = 0, k = 0; g < DIAG_VI_GROUPS; g++) {
@@ -183,6 +191,15 @@ static void keep_picture_stop(void) {
 }
 
 __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
+    if (interrupt == 5 || interrupt == 7 || interrupt == 8) diag_audio_handler_seen = 1;
+    if (diag_stage == 36 && interrupt == OS_INTERRUPT_PI_VI && diag_tvmode_seen) {
+        u16 now[32];
+        diag_vi_snapshot(now);
+        u32 mask = diag_vi_changed_groups(diag_tvmode_regs, now);
+        if (diag_audio_handler_seen) mask |= 1u << 8;
+        if (!((*(vu16*)0xCC002002) & 0x0004)) mask |= 1u << 9; // NIN clear: interlaced
+        diag_stripes_n(mask, 10);
+    }
     if (diag_stage == 31 && interrupt == OS_INTERRUPT_PI_VI) diag_freeze();
     if (diag_stage == 33 && (interrupt == 5 || interrupt == 7 || interrupt == 8)) diag_freeze(); // DSP_AI, DSP_DSP, AI_AI
     vi_irq_handler_t *table = OS_INTERRUPT_HANDLER_TABLE;
@@ -648,6 +665,10 @@ __attribute_used__ void pre_main() {
 }
 
 __attribute_used__ u32 get_tvmode() {
+    if (diag_stage == 36 && !diag_tvmode_seen) {
+        diag_vi_snapshot(diag_tvmode_regs);
+        diag_tvmode_seen = 1;
+    }
     if (diag_stage == 23) diag_freeze();
     if (diag_stage == 3) diag_halt(DIAG_GREEN);
     return rmode->viTVMode;

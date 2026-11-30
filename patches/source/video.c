@@ -697,15 +697,25 @@ void diag_halt(u32 yuv_color) {
 // Diagnostics: eight vertical stripes, left to right one per group of VI registers, red if
 // the IPL's first write to the VI changed that group, green if not (see diag_stage 35 in
 // main.c). Same plain 480p and stop as diag_halt().
+void diag_stripes_n(u32 changed_mask, u32 count);
+
 void diag_stripes(u32 changed_mask) {
+	diag_stripes_n(changed_mask, 8);
+}
+
+// Same with `count` stripes (up to 10) across the screen.
+void diag_stripes_n(u32 changed_mask, u32 count) {
 	preboot_irq_disable();
 	*(vu16*)0xCC005036 &= 0x7fff;
 
+	if (count < 1) count = 1;
+	if (count > 10) count = 10;
+	const u32 words = 320 / count; // 320 words = 640 pixels
 	const u32 red = 0x515A51F0, green = 0x91369122, black = VI_YUV_BLACK;
 	for (u32 w = 0; w < sizeof(diag_line) / sizeof(diag_line[0]); w++) {
-		u32 stripe = w / 40; // 40 words = 80 pixels, eight stripes across 640
-		u32 within = w % 40;
-		if (stripe >= 8 || within >= 36) diag_line[w] = black; // gap between stripes
+		u32 stripe = w / words;
+		u32 within = w % words;
+		if (stripe >= count || within >= words - 4) diag_line[w] = black; // gap between stripes
 		else diag_line[w] = (changed_mask & (1u << stripe)) ? red : green;
 	}
 	preboot_flush_dcache(diag_line, sizeof(diag_line));
