@@ -118,11 +118,14 @@ re-sync when the animation begins. Locking on takes a TV a second or so, which c
 the wait, so `2000` is a good starting point. If the console isn't in the animation's video
 mode yet when the wait starts, the wait still happens but without the picture.
 
-The loader keeps the screen blanked while it works. On a chip that replaces the console's own
-startup (PicoBoot, KunaiGC) nothing is shown before the black hold, so the TV locks on once,
-when the hold starts, and carries straight on into the animation -- the way a stock boot
-looks. (On PicoLoader the console's own startup picture still comes first.) Error and crash
-screens still switch the picture on.
+The loader keeps the screen blanked while it works. Error and crash screens still switch the
+picture on.
+
+On a KunaiGC, the chip's own loader has already switched the console to 480p by the time
+cubiboot starts. The loader stays in that exact mode, so the TV keeps the signal it locked
+onto at power-on instead of losing it to a mode change for as long as the loader works. It
+only switches to the interlaced mode the IPL has to be handed right before the IPL starts,
+so the TV drops the signal for a moment, just before the black hold.
 
 ## `preboot_sound_ticks` and `preboot_sound_effect`
 

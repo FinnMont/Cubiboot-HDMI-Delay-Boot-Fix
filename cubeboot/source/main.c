@@ -59,6 +59,42 @@ extern const void _end;
 void *xfb;
 GXRModeObj *rmode;
 
+// KunaiGC: the chip's own loader leaves the console in 480p. Switching to the console's
+// interlaced mode as the loader starts (as on PicoBoot) makes the TV lose that signal for
+// the whole time the loader works. Instead the loader stays in the mode that is already
+// running (blanked, which doesn't change the mode), and only switches to the interlaced
+// mode the IPL has to be handed (it hangs on 480p) right before the IPL starts.
+bool loader_keeps_running_video = false;
+GXRModeObj *loader_handoff_mode;   // the interlaced mode the IPL is handed (ipl.c may change it)
+
+static GXRModeObj *progressive_mode_for(u32 tvmode) {
+    switch (tvmode) {
+        case VI_NTSC:     return &TVNtsc480Prog;
+        case VI_EURGB60:  return &TVEurgb60Hz480Prog;
+        case VI_MPAL:     return &TVMpal480Prog;
+        default:          return NULL; // PAL 576p: not something a chip's loader leaves
+    }
+}
+
+// Same steps as the loader's own setup below, in the handoff mode.
+static void loader_switch_to_handoff_mode(void) {
+    rmode = loader_handoff_mode;
+    VIDEO_Configure(rmode);
+    VIDEO_SetNextFramebuffer(xfb);
+    VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
+    VIDEO_SetBlack(TRUE);
+    VIDEO_Flush();
+    VIDEO_WaitVSync();
+    VIDEO_WaitVSync();
+    // make sure the switch has reached the hardware before the IPL takes over
+    for (int i = 0; i < 10 && VIDEO_GetScanMode() != (rmode->viTVMode & 0x03); i++)
+        VIDEO_WaitVSync();
+    if ((rmode->viTVMode & 0x03) == VI_INTERLACE) {
+        while (VIDEO_GetNextField())
+            VIDEO_WaitVSync();
+    }
+}
+
 // this will be used during system init
 void *__attribute__((used)) __myArena1Hi = (void*)BS2_BASE_ADDR;
 
@@ -96,6 +132,9 @@ int main(int argc, char **argv) {
     Elf32_Sym* syment = (Elf32_Sym*) (addr + symshdr->sh_offset);
 
 #ifdef VIDEO_ENABLE
+    // Is the video already running? A PicoBoot-style chip starts the loader with it off; a
+    // KunaiGC's own loader has already switched it on, in 480p.
+    bool video_was_running = (*(vu16*)0xCC002002) & 1;
 	VIDEO_Init();
     // rmode = VIDEO_GetPreferredMode(NULL);
     // rmode = &TVNtsc480IntDf;
@@ -114,6 +153,14 @@ int main(int argc, char **argv) {
             rmode = &TVEurgb60Hz480IntDf;
             break;
     }
+    loader_handoff_mode = rmode;
+    if (video_was_running && VIDEO_GetScanMode() == VI_PROGRESSIVE) {
+        GXRModeObj *running_mode = progressive_mode_for(tvmode);
+        if (running_mode != NULL) {
+            rmode = running_mode;
+            loader_keeps_running_video = true;
+        }
+    }
     xfb = MEM_K0_TO_K1(ROUND_UP_1K(get_symbol_value(symshdr, syment, symstringdata, "_patches_end"))); // above patches, below stack
 #ifdef CONSOLE_ENABLE
 	console_init(xfb,20,20,rmode->fbWidth,rmode->xfbHeight,rmode->fbWidth*VI_DISPLAY_PIX_SZ);
@@ -121,14 +168,14 @@ int main(int argc, char **argv) {
 	VIDEO_Configure(rmode);
 	VIDEO_SetNextFramebuffer(xfb);
     VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-	// Keep the screen blanked: the loader shows nothing, and a picture here would only
-	// make a TV / HDMI adapter lock on and then lose the signal again when the IPL resets
-	// the video a moment later. Error and crash screens switch the picture on themselves
-	// (see halt.c).
+	// Keep the screen blanked: the loader shows nothing. Blanking doesn't change the video
+	// mode, so when the loader stays in the mode that is already running (see
+	// loader_keeps_running_video) the TV keeps the signal it has. Error and crash screens
+	// switch the picture on themselves (see halt.c).
 	VIDEO_SetBlack(TRUE);
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
-    if (rmode->viTVMode & VI_NON_INTERLACE) {
+    if ((rmode->viTVMode & 0x03) != VI_INTERLACE) {
         VIDEO_WaitVSync();
     }
     else {
@@ -359,6 +406,10 @@ int main(int argc, char **argv) {
     // unmount_current_device();
 
 #ifdef VIDEO_ENABLE
+    // as late as possible, so the TV keeps the 480p signal for as long as possible
+    if (loader_keeps_running_video) {
+        loader_switch_to_handoff_mode();
+    }
     VIDEO_WaitVSync();
 #endif
 
