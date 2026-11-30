@@ -804,10 +804,13 @@ __attribute_used__ void pre_menu_init(int unk) {
         VIWaitForRetrace();
         if (i == 1) {
             if (diag_stage == 29) diag_freeze(); // in the hold, just before the picture is taken over
+            // 45: stop straight after the framebuffer is cleared; 46: take over without
+            // clearing it; 47: stop inside the takeover before it does anything
+            keepon_diag = diag_stage == 45 ? 1 : diag_stage == 46 ? 2 : diag_stage == 47 ? 3 : 0;
             keep_picture_active = 0;
             holding_picture = keepon_take_over(rmode->viTVMode, rmode->viHeight) ||
                               preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
-            if (diag_stage == 30) diag_freeze(); // straight after
+            if (diag_stage == 30 || diag_stage == 46) diag_freeze(); // straight after
         }
         if (i == 30 && diag_stage == 26) diag_freeze();
         if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);

@@ -611,7 +611,20 @@ void keepon_irq(u32 vimode, u16 dispSizeY) {
 	keepon_holding = true;
 }
 
+// Diagnostics: 1 = stop for good straight after clearing the IPL's framebuffer (before
+// pointing the VI at it), 2 = point the VI at it without clearing it first, 3 = stop for
+// good straight away, before either (records whether the picture was being held).
+u32 keepon_diag = 0;
+u32 keepon_diag_was_holding = 0;
+
+static void keepon_diag_stop(void) {
+	preboot_irq_disable();
+	for (;;) {}
+}
+
 bool keepon_take_over(u32 vimode, u16 dispSizeY) {
+	keepon_diag_was_holding = keepon_holding;
+	if (keepon_diag == 3) keepon_diag_stop();
 	if (!keepon_holding) return false;
 	keepon_holding = false;
 
@@ -629,11 +642,14 @@ bool keepon_take_over(u32 vimode, u16 dispSizeY) {
 	if (!preboot_handover) return true; // black line stays; preboot_signal_end() restores
 
 	// The IPL hasn't drawn anything yet; it renders its first frame over this.
-	u32 *p = (u32*)(fb_start | 0x80000000);
-	for (u32 i = 0; i < fb_len / 4; i++) {
-		p[i] = VI_YUV_BLACK;
+	if (keepon_diag != 2) {
+		u32 *p = (u32*)(fb_start | 0x80000000);
+		for (u32 i = 0; i < fb_len / 4; i++) {
+			p[i] = VI_YUV_BLACK;
+		}
+		preboot_flush_dcache(p, fb_len);
 	}
-	preboot_flush_dcache(p, fb_len);
+	if (keepon_diag == 1) keepon_diag_stop();
 
 	u32 msr;
 	bool irq_off = preboot_wait_field_start(&msr);
