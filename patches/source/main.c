@@ -163,12 +163,56 @@ typedef void (*vi_irq_handler_t)(s16 interrupt, void *context);
 #define OS_INTERRUPT_HANDLER_TABLE ((vi_irq_handler_t*)0x80003040)
 __attribute_data__ static vi_irq_handler_t ipl_vi_handler = NULL;
 
+// diag_stage 41: a log of what the IPL changes in the VI. Event 0 is everything that
+// changed between pre_main and the IPL installing its VI handler (the end of VIInit);
+// events 1-8 are the first eight runs of its VI interrupt handler that changed anything.
+// Each change is two words: (event << 24) | (register << 16) | old value, then the new
+// value. Shown as hex during the preboot hold: row 1 is the number of changes logged, the
+// number of events, the guard report, and 0x41414141; then two changes per row.
+#define DIAG_LOG_MAX 32
+__attribute_data__ static u16 diag_log_regs[64];
+__attribute_data__ static u32 diag_log[2 * DIAG_LOG_MAX + 4];
+__attribute_data__ static u32 diag_log_n = 0;
+__attribute_data__ static u32 diag_log_events = 0;
+
+static void diag_log_snapshot(u16 *regs) {
+    vu16 *vi = (vu16*)0xCC002000;
+    for (u32 r = 0; r < 59; r++) regs[r] = vi[r];
+}
+
+static void diag_log_diff(u32 event, const u16 *before, const u16 *after) {
+    for (u32 r = 0; r < 59; r++) {
+        if (r == 22 || r == 23 || (r >= 24 && r <= 35) || r == 55) continue; // counters, interrupt status, latches
+        if (before[r] == after[r] || diag_log_n >= DIAG_LOG_MAX) continue;
+        diag_log[4 + diag_log_n * 2] = (event << 24) | (r << 16) | before[r];
+        diag_log[4 + diag_log_n * 2 + 1] = after[r];
+        diag_log_n++;
+    }
+}
+
 static void keep_picture_vi_handler(s16 interrupt, void *context) {
     u16 diag_before[32], diag_after[32]; // 25 registers in the groups
     bool diag_watch = (diag_stage == 32 || diag_stage == 35) && !diag_seen_vi_write;
     if (diag_watch) diag_vi_snapshot(diag_before);
 
+    u16 log_before[64], log_after[64];
+    bool log_watch = diag_stage == 41 && diag_log_events < 9;
+    if (log_watch) diag_log_snapshot(log_before);
+
     if (ipl_vi_handler != NULL) ipl_vi_handler(interrupt, context);
+
+    if (log_watch) {
+        diag_log_snapshot(log_after);
+        bool any = false;
+        for (u32 r = 0; r < 59 && !any; r++) {
+            if (r == 22 || r == 23 || (r >= 24 && r <= 35) || r == 55) continue;
+            if (log_before[r] != log_after[r]) any = true;
+        }
+        if (any) {
+            diag_log_events++;
+            diag_log_diff(diag_log_events, log_before, log_after);
+        }
+    }
 
     if (diag_watch) {
         diag_vi_snapshot(diag_after);
@@ -360,6 +404,11 @@ static void keepon_install_viinit_guard(void) {
 
 __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
     if (interrupt == 5 || interrupt == 7 || interrupt == 8) diag_audio_handler_seen = 1;
+    if (diag_stage == 41 && interrupt == OS_INTERRUPT_PI_VI && diag_log_events == 0) {
+        u16 now[64];
+        diag_log_snapshot(now);
+        diag_log_diff(0, diag_log_regs, now);
+    }
     if (diag_stage == 36 && interrupt == OS_INTERRUPT_PI_VI && diag_tvmode_seen && !diag_report_ready) {
         // note what changed now, show it once the preboot hold has a stable picture on
         u16 now[32];
@@ -757,6 +806,13 @@ __attribute_used__ void pre_menu_init(int unk) {
         if (i == 30 && diag_stage == 26) diag_freeze();
         if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);
         if (i == 30 && diag_stage == 39) diag_stripes_over_picture(keepon_guard_report, 10);
+        if (i == 30 && diag_stage == 41) {
+            diag_log[0] = diag_log_n;
+            diag_log[1] = diag_log_events;
+            diag_log[2] = keepon_guard_report;
+            diag_log[3] = 0x41414141;
+            diag_hex_screen(diag_log, 4 + diag_log_n * 2);
+        }
         if (i == 30 && diag_stage == 40) {
             diag_code[2] = keepon_guard_report;
             diag_hex_screen(diag_code, 68);
@@ -777,6 +833,7 @@ __attribute_used__ void pre_menu_init(int unk) {
 
 __attribute_used__ void pre_main() {
     diag_save_good_video(); // the loader's video, for the diagnostic screens (cheap)
+    if (diag_stage == 41) diag_log_snapshot(diag_log_regs);
     if (keep_picture_on) keepon_install_viinit_guard(); // diag_stage 37: installed, but always resets
     if (diag_stage == 22) diag_freeze();
     if (diag_stage == 2) diag_halt(DIAG_YELLOW);
