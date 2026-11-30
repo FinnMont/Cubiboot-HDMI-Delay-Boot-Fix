@@ -195,7 +195,9 @@ static void keep_picture_stop(void) {
 
 // KunaiGC: the IPL resets the VI. Right after asking for its video mode (the call
 // get_tvmode replaces on PAL IPLs), it hands that mode to the SDK's low-level __VIInit,
-// which resets the VI (DCR reset bit) and sets it up again in that mode, blanked. The VI
+// which notes the TV format at 0x800000CC, resets the VI (sthu of 2 to the DCR, a count
+// to 1000, then 0) and sets it up again in that mode, blanked. (Read off a PAL 1.0 IPL:
+// main calls it at 0x81300524, __VIInit is at 0x81368fcc.) The VI
 // briefly stops, and the TV loses the signal -- even though, on a KunaiGC with
 // force_progressive, the VI is already running in exactly that mode. (Seen as: between
 // get_tvmode and the IPL installing its VI handler, only VTR and the pre/post-blanking
@@ -277,11 +279,12 @@ static bool keepon_looks_like_viinit(u32 *fn, u32 *report) {
             known |= 1u << rd;
             continue;
         }
-        if (op == 44) { // sth rs(=rd), d(ra)
+        if (op == 44 || op == 45) { // sth / sthu rs(=rd), d(ra)
             if ((known & (1u << ra)) && val[ra] + (u32)simm == 0xcc002002 &&
                 (known & (1u << rd)) && val[rd] == 2) {
                 return true;
             }
+            if (op == 45 && (known & (1u << ra))) val[ra] += (u32)simm; // update form
             continue;
         }
         u32 w = 0; // registers this instruction may write
@@ -310,6 +313,9 @@ static void keepon_low_viinit_guard(u32 mode) {
                 ((vi[54] & 1) != 0) == progressive;
     if (same && keep_picture_on && diag_stage != 37) {
         keepon_guard_report |= 1u << 4;
+        // the one thing __VIInit does besides programming the VI: note the TV format
+        // (0x800000CC, which VIInit and VIConfigure read later)
+        *(vu32*)0x800000cc = mode >> 2;
         return; // already running in exactly this mode: no reset
     }
     keepon_guard_report |= 1u << 5;
