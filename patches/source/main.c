@@ -193,6 +193,72 @@ static void keep_picture_stop(void) {
     keepon_release();
 }
 
+// VIInit writes the IPL's own vertical settings (VTR and the pre/post-blanking) straight
+// to the VI before it installs its interrupt handler, and the TV loses the signal over
+// it -- too early for keep_picture_vi_handler, and putting them back afterwards
+// (keepon_undo_vertical) is too late. So before the IPL's main runs, find VIInit in the
+// IPL's code and switch those writes off (nop). VIInit is found by what it must do: call
+// __OSSetInterruptHandler with the VI interrupt (li r3,24 just before the bl); its start
+// is the nearest mflr r0 before that, with no blr in between. Inside it, the writes are
+// sth to 0xCC002000 + 0x0 (VTR), 0xC/0xE (PSB/PRB odd) and 0x10/0x12 (PSB/PRB even) --
+// the SDK addresses the VI registers at their fixed location, so these show up as sth
+// with 0x2000-based displacements. If anything doesn't match exactly, nothing is changed.
+// Returns what it found, for diag_stage 39: bit 0 the handler install, bit 1 VIInit's
+// start, bits 2-6 which of VTR, PSB odd, PRB odd, PSB even, PRB even it switched off,
+// bit 7 other VI writes in VIInit (left alone).
+extern void *(*__OSSetInterruptHandler)(s16 interrupt, void *handler);
+__attribute_data__ static u32 keepon_viinit_report = 0;
+
+static void keepon_patch_word(u32 *addr, u32 value) {
+    *addr = value;
+    asm volatile("dcbst 0,%0\n\tsync\n\ticbi 0,%0\n\tisync" : : "r"(addr) : "memory");
+}
+
+static u32 keepon_patch_viinit(void) {
+    u32 report = 0;
+    u32 target = (u32)__OSSetInterruptHandler;
+    if (target < 0x81300000 || target >= 0x81400000) return 0;
+
+    u32 *site = NULL;
+    for (u32 *p = (u32*)0x81300020; p < (u32*)0x81400000 && site == NULL; p++) {
+        u32 ins = *p;
+        if ((ins & 0xfc000003) != 0x48000001) continue; // bl
+        s32 off = ins & 0x03fffffc;
+        if (off & 0x02000000) off |= 0xfc000000;
+        if ((u32)p + off != target) continue;
+        for (int k = 1; k <= 6; k++) {
+            if (p[-k] == 0x38600018) { site = p; break; } // li r3, 24 (VI)
+        }
+    }
+    if (site == NULL) return report;
+    report |= 1u << 0;
+
+    u32 *start = NULL;
+    for (u32 *p = site - 1; p > site - 0x400; p--) {
+        if (*p == 0x4e800020) break;                      // blr: ran into the function before
+        if (*p == 0x7c0802a6) { start = p; break; }       // mflr r0
+    }
+    if (start == NULL) return report;
+    report |= 1u << 1;
+
+    static const u16 vertical[5] = { 0x2000, 0x200c, 0x200e, 0x2010, 0x2012 };
+    for (u32 *p = start; p < site; p++) {
+        u32 ins = *p;
+        if ((ins >> 26) != 44) continue; // sth
+        u16 d = ins & 0xffff;
+        bool hit = false;
+        for (int j = 0; j < 5; j++) {
+            if (d == vertical[j]) {
+                keepon_patch_word(p, 0x60000000); // nop
+                report |= 1u << (2 + j);
+                hit = true;
+            }
+        }
+        if (!hit && d >= 0x2000 && d < 0x2080) report |= 1u << 7;
+    }
+    return report;
+}
+
 __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
     if (interrupt == 5 || interrupt == 7 || interrupt == 8) diag_audio_handler_seen = 1;
     if (diag_stage == 36 && interrupt == OS_INTERRUPT_PI_VI && diag_tvmode_seen && !diag_report_ready) {
@@ -591,6 +657,7 @@ __attribute_used__ void pre_menu_init(int unk) {
         }
         if (i == 30 && diag_stage == 26) diag_freeze();
         if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);
+        if (i == 30 && diag_stage == 39) diag_stripes_over_picture(keepon_viinit_report, 10);
         if (tick_interval && i % tick_interval == 1) {
             Jac_PlaySe(sound_effect);
         }
@@ -607,6 +674,7 @@ __attribute_used__ void pre_menu_init(int unk) {
 
 __attribute_used__ void pre_main() {
     diag_save_good_video(); // the loader's video, for the diagnostic screens (cheap)
+    if (keep_picture_on && diag_stage != 37) keepon_viinit_report = keepon_patch_viinit();
     if (diag_stage == 22) diag_freeze();
     if (diag_stage == 2) diag_halt(DIAG_YELLOW);
     OSReport("RUNNING BEFORE MAIN\n");
