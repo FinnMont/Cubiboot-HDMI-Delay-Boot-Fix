@@ -96,6 +96,40 @@ static void loader_switch_to_handoff_mode(void) {
     }
 }
 
+// diag_stage 52 / 53: start the console's audio as soon as the settings are read, playing
+// silence (52) or extremely faint noise (53, one step either side of zero, far below
+// anything audible), so the TV gets an audio stream as early as possible -- on a stock boot
+// sound and picture start together. Stopped again just before the IPL starts (the IPL
+// then starts its own).
+static u16 early_audio_buf[1280] ATTRIBUTE_ALIGN(32); // 20 ms of 32 kHz stereo, 16-bit
+static bool early_audio_on = false;
+
+static void early_audio_requeue(void) {
+    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(early_audio_buf), sizeof(early_audio_buf));
+}
+
+static void early_audio_start(bool noise) {
+    u32 seed = 0x2545f491;
+    for (u32 i = 0; i < sizeof(early_audio_buf) / sizeof(early_audio_buf[0]); i++) {
+        seed = seed * 1664525 + 1013904223;
+        early_audio_buf[i] = noise ? ((seed >> 31) ? 0x0001 : 0xffff) : 0;
+    }
+    DCFlushRange(early_audio_buf, sizeof(early_audio_buf));
+    AUDIO_Init(NULL);
+    AUDIO_SetDSPSampleRate(AI_SAMPLERATE_32KHZ); // what the IPL's sound system uses
+    AUDIO_RegisterDMACallback(early_audio_requeue);
+    early_audio_requeue();
+    AUDIO_StartDMA();
+    early_audio_on = true;
+}
+
+static void early_audio_stop(void) {
+    if (!early_audio_on) return;
+    AUDIO_StopDMA();
+    AUDIO_RegisterDMACallback(NULL);
+    early_audio_on = false;
+}
+
 // this will be used during system init
 void *__attribute__((used)) __myArena1Hi = (void*)BS2_BASE_ADDR;
 
@@ -222,6 +256,9 @@ int main(int argc, char **argv) {
     // setup settings
     iprintf("Loading settings\n");
     load_settings();
+    if (settings.diag_stage == 52 || settings.diag_stage == 53) {
+        early_audio_start(settings.diag_stage == 53);
+    }
 
     // config.ini is read off whichever device actually carries it. Now that we know
     // what the user asked for, settle which volume the rest of the boot -- IPL dump
@@ -383,7 +420,7 @@ int main(int argc, char **argv) {
     // leaves both out.
     u32 diag = settings.diag_stage;
     set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && diag != 7 && diag != 11);
-    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || diag == 50 || diag == 51));
+    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || (diag >= 50 && diag <= 53)));
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -437,6 +474,8 @@ int main(int argc, char **argv) {
     //   49    leave the picture alone in the preboot hold (the IPL switches it on itself)
     //   50    as 49, with the IPL drawing the KunaiGC's full 480 lines (ipl_480_lines)
     //   51    the normal preboot hold, with the IPL drawing 480 lines
+    //   52    as 50, with the loader starting the console's audio early (silence)
+    //   53    as 50, with the loader starting the console's audio early (faint noise)
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {
@@ -456,6 +495,7 @@ int main(int argc, char **argv) {
 
     /*** Shutdown libOGC ***/
     GX_AbortFrame();
+    early_audio_stop();
     ASND_End();
     u32 bi2Addr = *(volatile u32*)0x800000F4;
     u32 osctxphys = *(volatile u32*)0x800000C0;
