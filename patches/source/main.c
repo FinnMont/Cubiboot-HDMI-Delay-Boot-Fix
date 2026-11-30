@@ -71,6 +71,17 @@ __attribute_data__ u32 diag_stage = 0;
 #define DIAG_MAGENTA 0x6ACA6ADE // 5: it has reached the black hold (pre_menu_init)
 #define DIAG_WHITE   0xEB80EB80 // 6: its main loop has run for a second (bs2tick)
 
+// 22 to 26 stop the boot at the same kind of points, but freeze it as it is -- no colour,
+// video and sound left exactly as they are -- to see at which point the TV loses the
+// signal: 22 at pre_main, 23 at get_tvmode, 24 at pre_thread_init, 25 at pre_menu_init,
+// 26 once the preboot hold has started.
+static void diag_freeze(void) {
+    u32 msr;
+    asm volatile("mfmsr %0" : "=r"(msr));
+    asm volatile("mtmsr %0" : : "r"(msr & ~0x8000) : "memory"); // interrupts off
+    for (;;) {}
+}
+
 // KunaiGC: keep the picture on through the IPL's own video setup (set by the loader when
 // it hands the IPL the 480p a KunaiGC's own loader started; see loader_keeps_running_video
 // in the loader's main.c).
@@ -400,6 +411,7 @@ __attribute_used__ char* resolve_default_folder() {
 }
 
 __attribute_used__ void pre_thread_init() {
+    if (diag_stage == 24) diag_freeze();
     if (diag_stage == 4) diag_halt(DIAG_BLUE);
     dolphin_ARAMInit();
     orig_thread_init();
@@ -445,6 +457,7 @@ __attribute_used__ void pre_thread_init() {
 }
 
 __attribute_used__ void pre_menu_init(int unk) {
+    if (diag_stage == 25) diag_freeze();
     if (diag_stage == 5) diag_halt(DIAG_MAGENTA);
     menu_init(unk);
 
@@ -489,6 +502,7 @@ __attribute_used__ void pre_menu_init(int unk) {
             holding_picture = keepon_take_over(rmode->viTVMode, rmode->viHeight) ||
                               preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
         }
+        if (i == 30 && diag_stage == 26) diag_freeze();
         if (tick_interval && i % tick_interval == 1) {
             Jac_PlaySe(sound_effect);
         }
@@ -504,6 +518,7 @@ __attribute_used__ void pre_menu_init(int unk) {
 }
 
 __attribute_used__ void pre_main() {
+    if (diag_stage == 22) diag_freeze();
     if (diag_stage == 2) diag_halt(DIAG_YELLOW);
     OSReport("RUNNING BEFORE MAIN\n");
 
@@ -573,6 +588,7 @@ __attribute_used__ void pre_main() {
 }
 
 __attribute_used__ u32 get_tvmode() {
+    if (diag_stage == 23) diag_freeze();
     if (diag_stage == 3) diag_halt(DIAG_GREEN);
     return rmode->viTVMode;
 }
