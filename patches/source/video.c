@@ -665,11 +665,13 @@ void keepon_release(void) {
 // IPL started (diag_save_good_video), so the TV is known to show it.
 // ---------------------------------------------------------------------------------
 
-static u32 diag_line[512] __attribute__((aligned(32))); // 2 KiB, one 640-pixel line fits
+// In Cubiboot's own low-memory block (below 16 MiB, so the framebuffer registers take a
+// plain address).
+static u32 diag_line[512] __attribute__((aligned(32), section(".data_lowmem"))); // 2 KiB
 
 // The VI exactly as the loader left it, saved as the IPL starts (diag_save_good_video,
-// from pre_main): a 480p picture the TV is known to show. The diagnostic screens put that
-// back rather than setting the VI up from scratch.
+// from pre_main): a 480p picture the TV is known to show. The diagnostic screens go back to
+// that rather than setting the VI up from scratch.
 static u16 diag_good_regs[64];
 static bool diag_good_saved = false;
 
@@ -678,47 +680,39 @@ void diag_save_good_video(void) {
 	diag_good_saved = true;
 }
 
-// Show diag_line on every line (stride 0), in the saved video mode if there is one.
+// Show diag_line on every line (stride 0). No reset: the saved timing is written back only
+// where it differs from what the VI has now, then the framebuffer and picture registers,
+// and the display configuration and clock last.
 static void diag_show_line(void) {
-	u32 addr = ((u32)diag_line & 0x3fffffff) >> 5; // in 32-byte units (POFF), MEM1 is above 16 MiB here
-	u16 fb_hi = (u16)((1 << 12) | ((addr >> 16) & 0xff));
-	u16 fb_lo = (u16)(addr & 0xffff);
-
+	u32 fb = (u32)diag_line & 0x3fffffff; // physical, below 16 MiB
 	if (!diag_good_saved) {
-		ogc__VIInit(VI_TVMODE_NTSC_PROG);
-		const struct _timing *tm = __gettiming(VI_TVMODE_NTSC_PROG);
-		_viReg[VIREG_TFBL_HI] = fb_hi;
-		_viReg[VIREG_TFBL_LO] = fb_lo;
-		_viReg[VIREG_BFBL_HI] = (u16)((addr >> 16) & 0xff);
-		_viReg[VIREG_BFBL_LO] = fb_lo;
-		_viReg[VIREG_PICCONF] = (u16)(40 << 8);
-		_viReg[37] = 0;
-		_viReg[VIREG_PSB_ODD] = tm->psbOdd;
-		_viReg[VIREG_PRB_ODD] = tm->prbOdd;
-		_viReg[VIREG_PSB_EVEN] = tm->psbEven;
-		_viReg[VIREG_PRB_EVEN] = tm->prbEven;
-		_viReg[VIREG_VTR] = (u16)((tm->acv << 4) | tm->equ);
-		return;
+		// nothing saved (shouldn't happen): keep whatever timing is running
+		for (u32 i = 0; i < 59; i++) diag_good_regs[i] = _viReg[i];
+		diag_good_regs[VIREG_PICCONF] = (u16)(40 << 8);
 	}
 
-	// reset the interface, then every setting as saved, the framebuffer pointed at our
-	// line, and only then enable it again
-	vu32 cnt = 0;
-	_viReg[VIREG_DCR] = 0x02;
-	while (cnt < 1000) cnt++;
-	_viReg[VIREG_DCR] = 0x00;
+	static const u8 timing[] = { 2, 3, 4, 5, 10, 11, 12, 13, 37, 56, 57, 58 };
+	for (u32 i = 0; i < sizeof(timing); i++) {
+		u8 r = timing[i];
+		if (_viReg[r] != diag_good_regs[r]) _viReg[r] = diag_good_regs[r];
+	}
 
-	static const u8 restore[] = { 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 24, 25, 26, 27,
-		37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 56, 57, 58 };
-	for (u32 i = 0; i < sizeof(restore); i++) _viReg[restore[i]] = diag_good_regs[restore[i]];
-
-	_viReg[VIREG_TFBL_HI] = fb_hi;
-	_viReg[VIREG_TFBL_LO] = fb_lo;
-	_viReg[VIREG_BFBL_HI] = (u16)((addr >> 16) & 0xff);
-	_viReg[VIREG_BFBL_LO] = fb_lo;
+	_viReg[VIREG_TFBL_HI] = (u16)((fb >> 16) & 0xff);
+	_viReg[VIREG_TFBL_LO] = (u16)(fb & 0xffff);
+	_viReg[VIREG_BFBL_HI] = (u16)((fb >> 16) & 0xff);
+	_viReg[VIREG_BFBL_LO] = (u16)(fb & 0xffff);
 	_viReg[VIREG_PICCONF] = (u16)(diag_good_regs[VIREG_PICCONF] & 0xff00); // same words per line, stride 0
 
-	_viReg[VIREG_DCR] = diag_good_regs[VIREG_DCR];
+	_viReg[VIREG_PSB_ODD] = diag_good_regs[VIREG_PSB_ODD];
+	_viReg[VIREG_PRB_ODD] = diag_good_regs[VIREG_PRB_ODD];
+	_viReg[VIREG_PSB_EVEN] = diag_good_regs[VIREG_PSB_EVEN];
+	_viReg[VIREG_PRB_EVEN] = diag_good_regs[VIREG_PRB_EVEN];
+	if (diag_good_saved && (diag_good_regs[VIREG_VTR] >> 4) != 0) {
+		_viReg[VIREG_VTR] = diag_good_regs[VIREG_VTR];
+	}
+
+	if (_viReg[VIREG_DCR] != diag_good_regs[VIREG_DCR]) _viReg[VIREG_DCR] = diag_good_regs[VIREG_DCR];
+	if (_viReg[54] != diag_good_regs[54]) _viReg[54] = diag_good_regs[54];
 }
 
 void diag_halt(u32 yuv_color) {
