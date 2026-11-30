@@ -71,6 +71,10 @@ __attribute_data__ u32 diag_stage = 0;
 #define DIAG_MAGENTA 0x6ACA6ADE // 5: it has reached the black hold (pre_menu_init)
 #define DIAG_WHITE   0xEB80EB80 // 6: its main loop has run for a second (bs2tick)
 
+// 48: half a second into the hold, show as hex what the picture-keeping did and the VI at
+// a few points (keepon_diag_report in video.c). 49: leave the picture alone in the hold --
+// no takeover, no un-blanking -- so the IPL switches its own picture on for the animation.
+//
 // 22 to 30 stop the boot at the same kind of points, but freeze it as it is -- no colour,
 // video and sound left exactly as they are -- to see at which point the TV loses the
 // signal: 22 at pre_main, 23 at get_tvmode, 24 at pre_thread_init, 25 at pre_menu_init,
@@ -796,6 +800,8 @@ __attribute_used__ void pre_menu_init(int unk) {
     // IPL's own UI sounds N times spread across the hold, through its own sound player,
     // so the TV has unmuted before the animation's sound starts.
     bool holding_picture = false;
+    bool diag48_took = false, diag48_began = false;
+    static u32 diag48_words[64];
     const u32 sound_effect = preboot_sound_effect ? preboot_sound_effect : 0x0b;
     u32 tick_interval = preboot_sound_ticks ? total_frames / preboot_sound_ticks : 0;
     if (tick_interval == 1) tick_interval = 2; // more ticks than fields: every other field
@@ -807,10 +813,20 @@ __attribute_used__ void pre_menu_init(int unk) {
             // 45: stop straight after the framebuffer is cleared; 46: take over without
             // clearing it; 47: stop inside the takeover before it does anything
             keepon_diag = diag_stage == 45 ? 1 : diag_stage == 46 ? 2 : diag_stage == 47 ? 3 : 0;
-            keep_picture_active = 0;
-            holding_picture = keepon_take_over(rmode->viTVMode, rmode->viHeight) ||
-                              preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
+            if (diag_stage == 48) keepon_diag_snap(4);
+            if (diag_stage != 49) {
+                keep_picture_active = 0;
+                diag48_took = keepon_take_over(rmode->viTVMode, rmode->viHeight);
+                diag48_began = !diag48_took && preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
+                holding_picture = diag48_took || diag48_began;
+            }
+            if (diag_stage == 48) keepon_diag_snap(5);
             if (diag_stage == 30 || diag_stage == 46) diag_freeze(); // straight after
+        }
+        if (i == 30 && diag_stage == 48) {
+            keepon_diag_snap(6);
+            keepon_diag_report(diag48_words, rmode->viTVMode, rmode->viHeight, diag48_took, diag48_began, holding_picture);
+            diag_hex_screen(diag48_words, 64);
         }
         if (i == 30 && diag_stage == 26) diag_freeze();
         if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);
@@ -830,7 +846,7 @@ __attribute_used__ void pre_menu_init(int unk) {
             Jac_PlaySe(sound_effect);
         }
     }
-    if (keep_picture_active) {
+    if (keep_picture_active && diag_stage != 49) {
         // the hold was too short to take the picture over (preboot_delay_ms 0 or tiny)
         keep_picture_active = 0;
         holding_picture = keepon_take_over(rmode->viTVMode, rmode->viHeight);

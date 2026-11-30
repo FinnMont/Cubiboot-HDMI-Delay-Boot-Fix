@@ -433,6 +433,8 @@ int main(int argc, char **argv) {
     //   40    show the IPL's code around that call as hex, during the preboot hold
     //   41    log what the IPL changes in the VI as it starts up, as hex during the hold
     //   45-47 split the preboot hold's takeover of the picture (see the patches' main.c)
+    //   48    report, as hex, what the picture-keeping did and the VI at a few points
+    //   49    leave the picture alone in the preboot hold (the IPL switches it on itself)
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {

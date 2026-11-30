@@ -502,6 +502,7 @@ void preboot_signal_end(void) {
 // here rather than shared.
 // ---------------------------------------------------------------------------------
 
+static u16 diag_good_regs[64];
 static bool keepon_holding = false;
 static bool keepon_line_ready = false;
 static u16 keepon_ipl[PREBOOT_NREGS];  // the IPL's own values, as it last wrote them
@@ -546,11 +547,36 @@ static void keepon_write_ipl_regs(void) {
 	}
 }
 
+// diag_stage 48: what keepon_irq did, and the VI at a few points (keepon_diag_report)
+static u32 keepon_stat_calls = 0, keepon_stat_applied = 0, keepon_stat_reasons = 0, keepon_stat_last = 0;
+#define KEEPON_SETS 7
+#define KEEPON_SET_REGS 16
+static const u8 keepon_set_regs[KEEPON_SET_REGS] = { 0, 1, 6, 7, 8, 9, 14, 15, 18, 19, 36, 54, 37, 56, 2, 3 };
+static u16 keepon_sets[KEEPON_SETS][KEEPON_SET_REGS];
+static u32 keepon_first_seen = 0;
+
+static void keepon_set_from(u32 set, const u16 *regs, const u8 *which, u32 n) {
+	for (u32 k = 0; k < KEEPON_SET_REGS; k++) {
+		keepon_sets[set][k] = 0;
+		for (u32 j = 0; j < n; j++) {
+			if ((which ? which[j] : j) == keepon_set_regs[k]) keepon_sets[set][k] = regs[j];
+		}
+	}
+}
+
+void keepon_diag_snap(u32 set) {
+	if (set >= KEEPON_SETS) return;
+	for (u32 k = 0; k < KEEPON_SET_REGS; k++) keepon_sets[set][k] = _viReg[keepon_set_regs[k]];
+}
+
+#define KEEPON_OUT(n) do { keepon_stat_reasons |= 1u << (n); keepon_stat_last = (n); return; } while (0)
+
 void keepon_irq(u32 vimode, u16 dispSizeY) {
+	keepon_stat_calls++;
 	const struct _timing *tm = __gettiming(vimode);
-	if (tm == NULL) return;
+	if (tm == NULL) KEEPON_OUT(1);
 	u16 dcr = _viReg[VIREG_DCR];
-	if (!(dcr & 0x0001) || (dcr & 0x0002)) return;
+	if (!(dcr & 0x0001) || (dcr & 0x0002)) KEEPON_OUT(2);
 
 	u16 cur[PREBOOT_NREGS];
 	for (u32 i = 0; i < PREBOOT_NREGS; i++) cur[i] = _viReg[preboot_regs[i]];
@@ -563,26 +589,30 @@ void keepon_irq(u32 vimode, u16 dispSizeY) {
 				changed = true;
 			}
 		}
-		if (!changed) return;
+		if (!changed) KEEPON_OUT(4);
 		if ((keepon_ipl[0] >> 4) != 0) {
 			// The IPL has switched its own picture on: give it its registers back.
 			keepon_write_ipl_regs();
 			keepon_holding = false;
-			return;
+			KEEPON_OUT(5);
 		}
 	} else {
-		if ((cur[0] >> 4) != 0) return; // picture on, nothing to do
+		if ((cur[0] >> 4) != 0) KEEPON_OUT(3); // picture on, nothing to do
 		for (u32 i = 0; i < PREBOOT_NREGS; i++) keepon_ipl[i] = cur[i];
+		if (!keepon_first_seen) {
+			keepon_first_seen = 1;
+			keepon_diag_snap(1); // the IPL's first blanked picture, as it wrote it
+		}
 	}
 
 	// Only act on exactly what we expect: the IPL's mode, blanked.
-	if ((keepon_ipl[0] & 0x0f) != tm->equ) return;
+	if ((keepon_ipl[0] & 0x0f) != tm->equ) KEEPON_OUT(6);
 	s32 lines = keepon_lines(tm, vimode, dispSizeY);
-	if (lines < 0) return;
+	if (lines < 0) KEEPON_OUT(7);
 	u16 timing[5];
-	if (!keepon_unblanked(tm, lines, keepon_ipl, timing)) return;
+	if (!keepon_unblanked(tm, lines, keepon_ipl, timing)) KEEPON_OUT(8);
 	u32 wpl = (keepon_ipl[9] >> 8) & 0x7f;
-	if (wpl == 0 || wpl * 32 > sizeof(preboot_black_line)) return;
+	if (wpl == 0 || wpl * 32 > sizeof(preboot_black_line)) KEEPON_OUT(9);
 
 	if (!keepon_line_ready) {
 		for (u32 i = 0; i < sizeof(preboot_black_line) / sizeof(u32); i++) {
@@ -608,6 +638,9 @@ void keepon_irq(u32 vimode, u16 dispSizeY) {
 	for (u32 i = PREBOOT_NREGS; i-- > 0;) { // framebuffer first, VTR last
 		_viReg[preboot_regs[i]] = keepon_ours[i];
 	}
+	keepon_stat_applied++;
+	keepon_stat_reasons |= 1u << (keepon_holding ? 11 : 10);
+	keepon_stat_last = keepon_holding ? 11 : 10;
 	keepon_holding = true;
 }
 
@@ -662,6 +695,35 @@ bool keepon_take_over(u32 vimode, u16 dispSizeY) {
 	return true;
 }
 
+// diag_stage 48: 64 words for diag_hex_screen. Row 0: marker, keepon_irq calls << 16 |
+// times it put the picture on, the reasons it returned (bit n = reason n), last reason <<
+// 24 | was holding at the takeover << 16 | takeover result << 8 | preboot_signal_begin
+// result. Row 1: the IPL's video mode, its height << 16 | lines per field, the mode's equ <<
+// 16 | active lines, preboot_handover << 24 | preboot_active << 16 | keepon_holding << 8 |
+// holding_picture. Then seven sets of 2 rows (registers in pairs, see keepon_set_regs):
+// the loader's (pre_main), the IPL's first blanked write, the IPL's latest, Cubiboot's,
+// the VI just before the takeover, just after, and half a second into the hold.
+void keepon_diag_report(u32 *w, u32 vimode, u16 dispSizeY, u32 took_over, u32 began, u32 holding_picture) {
+	const struct _timing *tm = __gettiming(vimode);
+	s32 lines = tm ? keepon_lines(tm, vimode, dispSizeY) : -1;
+	w[0] = 0x48484848;
+	w[1] = (keepon_stat_calls << 16) | (keepon_stat_applied & 0xffff);
+	w[2] = keepon_stat_reasons;
+	w[3] = (keepon_stat_last << 24) | ((keepon_diag_was_holding & 0xff) << 16) | ((took_over & 0xff) << 8) | (began & 0xff);
+	w[4] = vimode;
+	w[5] = ((u32)dispSizeY << 16) | ((u32)lines & 0xffff);
+	w[6] = tm ? (((u32)tm->equ << 16) | tm->acv) : 0xdeaddead;
+	w[7] = ((u32)preboot_handover << 24) | ((u32)preboot_active << 16) | ((u32)keepon_holding << 8) | (holding_picture & 0xff);
+	keepon_set_from(0, diag_good_regs, NULL, 59);
+	keepon_set_from(2, keepon_ipl, preboot_regs, PREBOOT_NREGS);
+	keepon_set_from(3, keepon_ours, preboot_regs, PREBOOT_NREGS);
+	for (u32 set = 0; set < KEEPON_SETS; set++) {
+		for (u32 k = 0; k < KEEPON_SET_REGS / 2; k++) {
+			w[8 + set * 8 + k] = ((u32)keepon_sets[set][k * 2] << 16) | keepon_sets[set][k * 2 + 1];
+		}
+	}
+}
+
 void keepon_release(void) {
 	if (!keepon_holding) return;
 	keepon_holding = false;
@@ -688,7 +750,6 @@ static u32 diag_line[512] __attribute__((aligned(32), section(".data_lowmem")));
 // The VI exactly as the loader left it, saved as the IPL starts (diag_save_good_video,
 // from pre_main): a 480p picture the TV is known to show. The diagnostic screens go back to
 // that rather than setting the VI up from scratch.
-static u16 diag_good_regs[64];
 static bool diag_good_saved = false;
 
 void diag_save_good_video(void) {
