@@ -71,10 +71,12 @@ __attribute_data__ u32 diag_stage = 0;
 #define DIAG_MAGENTA 0x6ACA6ADE // 5: it has reached the black hold (pre_menu_init)
 #define DIAG_WHITE   0xEB80EB80 // 6: its main loop has run for a second (bs2tick)
 
-// 22 to 26 stop the boot at the same kind of points, but freeze it as it is -- no colour,
+// 22 to 30 stop the boot at the same kind of points, but freeze it as it is -- no colour,
 // video and sound left exactly as they are -- to see at which point the TV loses the
 // signal: 22 at pre_main, 23 at get_tvmode, 24 at pre_thread_init, 25 at pre_menu_init,
-// 26 once the preboot hold has started.
+// 27 straight after the IPL's menu_init, 28 just before the preboot hold, 29 in the hold
+// just before the picture is taken over (keepon_take_over), 30 straight after that, 26 half
+// a second into the hold.
 static void diag_freeze(void) {
     u32 msr;
     asm volatile("mfmsr %0" : "=r"(msr));
@@ -761,6 +763,7 @@ __attribute_used__ void pre_menu_init(int unk) {
     if (diag_stage == 25) diag_freeze();
     if (diag_stage == 5) diag_halt(DIAG_MAGENTA);
     menu_init(unk);
+    if (diag_stage == 27) diag_freeze(); // straight after the IPL's menu_init
 
     // change default menu
     *prev_menu_id = MENU_GAMESELECT_TRANSITION_ID;
@@ -796,12 +799,15 @@ __attribute_used__ void pre_menu_init(int unk) {
     const u32 sound_effect = preboot_sound_effect ? preboot_sound_effect : 0x0b;
     u32 tick_interval = preboot_sound_ticks ? total_frames / preboot_sound_ticks : 0;
     if (tick_interval == 1) tick_interval = 2; // more ticks than fields: every other field
+    if (diag_stage == 28) diag_freeze(); // just before the preboot hold starts
     for (u32 i = 0; i < total_frames; i++) {
         VIWaitForRetrace();
         if (i == 1) {
+            if (diag_stage == 29) diag_freeze(); // in the hold, just before the picture is taken over
             keep_picture_active = 0;
             holding_picture = keepon_take_over(rmode->viTVMode, rmode->viHeight) ||
                               preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
+            if (diag_stage == 30) diag_freeze(); // straight after
         }
         if (i == 30 && diag_stage == 26) diag_freeze();
         if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);

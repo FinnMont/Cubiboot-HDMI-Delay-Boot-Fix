@@ -422,7 +422,7 @@ int main(int argc, char **argv) {
     //         the patches' main.c)
     //   7     neither keep the picture on inside the IPL nor give it 480 lines
     //   11    give the IPL 480 lines (hangs it), and don't keep the picture on
-    //   22-26 freeze the IPL at a given point without touching video or sound (see the
+    //   22-30 freeze the IPL at a given point without touching video or sound (see the
     //         patches' main.c)
     //   31-35 freeze it / report on what it does between get_tvmode and pre_thread_init
     //   36    report what VIInit changes, shown during the preboot hold
