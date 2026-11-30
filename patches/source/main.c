@@ -193,127 +193,153 @@ static void keep_picture_stop(void) {
     keepon_release();
 }
 
-// VIInit writes the IPL's own vertical settings (VTR and the pre/post-blanking) straight
-// to the VI before it installs its interrupt handler, and the TV loses the signal over
-// it -- too early for keep_picture_vi_handler, and putting them back afterwards
-// (keepon_undo_vertical) is too late. So before the IPL's main runs, find VIInit in the
-// IPL's code and switch those writes off (nop). VIInit is found by what it must do: call
-// __OSSetInterruptHandler with the VI interrupt (li r3,24 just before the bl); its start
-// is the nearest mflr r0 before that, with no blr in between.
+// KunaiGC: the IPL resets the VI. Right after asking for its video mode (the call
+// get_tvmode replaces on PAL IPLs), it hands that mode to the SDK's low-level __VIInit,
+// which resets the VI (DCR reset bit) and sets it up again in that mode, blanked. The VI
+// briefly stops, and the TV loses the signal -- even though, on a KunaiGC with
+// force_progressive, the VI is already running in exactly that mode. (Seen as: between
+// get_tvmode and the IPL installing its VI handler, only VTR and the pre/post-blanking
+// change -- what a reset into the same mode leaves different.)
 //
-// Inside it, the stores to the VI are found by following which registers hold the VI's
-// address: lis rX,0xCC00 (then 0x2000-based displacements), that plus 0x2000 (addi/ori,
-// or a word loaded from the IPL's small data areas holding 0xCC002000), then small
-// displacements. A register stops counting as soon as anything else could have written
-// it (any other instruction naming it as a destination, or a call for the volatile ones).
-// sth to VTR (0x0), PSB/PRB odd (0xC/0xE) and PSB/PRB even (0x10/0x12) are switched off.
-// If anything doesn't match, nothing is changed.
+// So before the IPL's main runs, that call is pointed at keepon_low_viinit_guard instead,
+// which skips the reset when the VI is already running in the requested mode, and calls
+// the IPL's own __VIInit otherwise. The call is found as the first bl after the call to
+// get_tvmode, and only taken if its target looks like __VIInit: early on it stores 2 (the
+// reset bit) to the VI's display configuration register. If anything doesn't match,
+// nothing is changed.
 //
-// Returns what it found, for diag_stage 39: bit 0 the handler install, bit 1 VIInit's
-// start, bits 2-6 which of VTR, PSB odd, PRB odd, PSB even, PRB even it switched off,
-// bit 7 a register holding the VI's address, bit 8 other stores to the VI (left alone),
-// bit 9 a store to the display configuration (DCR) among them.
-extern void *(*__OSSetInterruptHandler)(s16 interrupt, void *handler);
-__attribute_data__ static u32 keepon_viinit_report = 0;
+// keepon_guard_report, for diag_stage 39: bit 0 found the call to get_tvmode, bit 1 found
+// the bl after it, bit 2 its target looks like __VIInit, bit 3 the bl was redirected,
+// bit 4 the guard ran and skipped the reset, bit 5 the guard ran and called __VIInit
+// (the VI wasn't in that mode), bit 6 a register holding a VI register's address was
+// found in the target.
+__attribute_data__ static u32 keepon_guard_report = 0;
+__attribute_data__ static void (*ipl_low_viinit)(u32 mode) = NULL;
 
 static void keepon_patch_word(u32 *addr, u32 value) {
     *addr = value;
     asm volatile("dcbst 0,%0\n\tsync\n\ticbi 0,%0\n\tisync" : : "r"(addr) : "memory");
 }
 
-static u32 keepon_patch_viinit(void) {
-    u32 report = 0;
-    u32 target = (u32)__OSSetInterruptHandler;
-    if (target < 0x81300000 || target >= 0x81400000) return 0;
+static u32 *keepon_bl_target(u32 *p) {
+    u32 ins = *p;
+    if ((ins & 0xfc000003) != 0x48000001) return NULL; // bl
+    s32 off = ins & 0x03fffffc;
+    if (off & 0x02000000) off |= 0xfc000000;
+    return (u32*)((u32)p + off);
+}
 
-    u32 *site = NULL;
-    for (u32 *p = (u32*)0x81300020; p < (u32*)0x81400000 && site == NULL; p++) {
-        u32 ins = *p;
-        if ((ins & 0xfc000003) != 0x48000001) continue; // bl
-        s32 off = ins & 0x03fffffc;
-        if (off & 0x02000000) off |= 0xfc000000;
-        if ((u32)p + off != target) continue;
-        for (int k = 1; k <= 6; k++) {
-            if (p[-k] == 0x38600018) { site = p; break; } // li r3, 24 (VI)
-        }
-    }
-    if (site == NULL) return report;
-    report |= 1u << 0;
+static u32 keepon_make_bl(u32 *from, void *to) {
+    return 0x48000001 | (((u32)to - (u32)from) & 0x03fffffc);
+}
 
-    u32 *start = NULL;
-    for (u32 *p = site - 1; p > site - 0x400; p--) {
-        if (*p == 0x4e800020) break;                      // blr: ran into the function before
-        if (*p == 0x7c0802a6) { start = p; break; }       // mflr r0
-    }
-    if (start == NULL) return report;
-    report |= 1u << 1;
-
+// Does the code at fn store 2 to the VI's DCR (0xCC002002) within its first instructions?
+// Follows the constant each register holds (lis / li / addi / addis / ori, or a word
+// loaded from the IPL's small data areas), and forgets a register as soon as anything
+// else could have written it.
+static bool keepon_looks_like_viinit(u32 *fn, u32 *report) {
     u32 r2, r13;
     asm volatile("mr %0,2" : "=r"(r2));
     asm volatile("mr %0,13" : "=r"(r13));
-
-    u32 hi = 0;   // registers holding 0xCC000000
-    u32 base = 0; // registers holding 0xCC002000
-    static const u16 vertical[5] = { 0x0, 0xc, 0xe, 0x10, 0x12 };
-    for (u32 *p = start; p < site; p++) {
+    u32 known = 0;
+    u32 val[32];
+    for (u32 *p = fn; p < fn + 64; p++) {
         u32 ins = *p;
         u32 op = ins >> 26;
         u32 rd = (ins >> 21) & 31, ra = (ins >> 16) & 31;
         u32 uimm = ins & 0xffff;
         s32 simm = (s16)uimm;
+        if (ins == 0x4e800020) break; // blr
 
-        if (op == 15 && ra == 0 && uimm == 0xcc00) { // lis rd, 0xCC00
-            hi |= 1u << rd; base &= ~(1u << rd); report |= 1u << 7; continue;
-        }
-        if (op == 14 && ra != 0 && (hi & (1u << ra)) && uimm == 0x2000) { // addi rd, ra, 0x2000
-            u32 was_hi = hi & (1u << ra);
-            hi &= ~(1u << rd); base |= 1u << rd; if (rd != ra && was_hi) hi |= 1u << ra;
-            report |= 1u << 7; continue;
-        }
-        if (op == 24 && (hi & (1u << rd)) && uimm == 0x2000) { // ori ra, rs(=rd field), 0x2000
-            hi &= ~(1u << ra); base |= 1u << ra; report |= 1u << 7; continue;
-        }
-        if (op == 32 && (ra == 13 || ra == 2)) { // lwz rd, d(r13/r2): a pointer to the VI?
-            u32 v = *(u32*)((ra == 13 ? r13 : r2) + simm);
-            hi &= ~(1u << rd); base &= ~(1u << rd);
-            if (v == 0xcc002000) { base |= 1u << rd; report |= 1u << 7; }
-            else if (v == 0xcc000000) { hi |= 1u << rd; report |= 1u << 7; }
-            continue;
-        }
-        if (op == 44 || op == 45) { // sth / sthu rd(=rs), d(ra)
-            s32 reg = -1;
-            if (base & (1u << ra)) reg = simm;
-            else if (hi & (1u << ra)) reg = simm - 0x2000;
-            if (reg >= 0 && reg < 0x80) {
-                bool hit = false;
-                for (int j = 0; j < 5; j++) {
-                    if (reg == vertical[j] && op == 44) {
-                        keepon_patch_word(p, 0x60000000); // nop
-                        report |= 1u << (2 + j);
-                        hit = true;
-                    }
-                }
-                if (!hit) report |= 1u << 8;
-                if (reg == 0x2) report |= 1u << 9;
+        if (op == 14 || op == 15) { // addi / addis (li / lis with ra = 0)
+            if (ra == 0 || (known & (1u << ra))) {
+                u32 from = ra == 0 ? 0 : val[ra];
+                val[rd] = from + (op == 15 ? (uimm << 16) : (u32)simm);
+                known |= 1u << rd;
+            } else {
+                known &= ~(1u << rd);
             }
-            if (op == 45) { hi &= ~(1u << ra); base &= ~(1u << ra); }
+            if ((known & (1u << rd)) && (val[rd] & 0xffffff00) == 0xcc002000) *report |= 1u << 6;
             continue;
         }
-
-        // anything else that could write a register: forget it
-        if (op == 18 && (ins & 1)) { hi &= ~0x1ff9u; base &= ~0x1ff9u; continue; } // bl: r0, r3-r12
-        if (op == 31) { hi &= ~((1u << rd) | (1u << ra)); base &= ~((1u << rd) | (1u << ra)); continue; }
-        if (op == 20 || op == 21 || op == 23 || (op >= 24 && op <= 29)) { // rotates, logical immediates: write ra
-            hi &= ~(1u << ra); base &= ~(1u << ra); continue;
+        if (op == 24 || op == 25) { // ori / oris ra, rs(=rd field), uimm
+            if (known & (1u << rd)) {
+                val[ra] = val[rd] | (op == 25 ? (uimm << 16) : uimm);
+                known |= 1u << ra;
+                if ((val[ra] & 0xffffff00) == 0xcc002000) *report |= 1u << 6;
+            } else {
+                known &= ~(1u << ra);
+            }
+            continue;
         }
-        if (op == 33 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 47) {
-            hi &= ~(1u << ra); base &= ~(1u << ra); // update forms write ra
+        if (op == 32 && (ra == 13 || ra == 2)) { // lwz rd, d(r13 / r2)
+            val[rd] = *(u32*)((ra == 13 ? r13 : r2) + simm);
+            known |= 1u << rd;
+            continue;
         }
-        if ((op >= 7 && op <= 15) || (op >= 32 && op <= 35) || (op >= 40 && op <= 43) || op == 46) {
-            hi &= ~(1u << rd); base &= ~(1u << rd); // loads, arithmetic immediates write rd
+        if (op == 44) { // sth rs(=rd), d(ra)
+            if ((known & (1u << ra)) && val[ra] + (u32)simm == 0xcc002002 &&
+                (known & (1u << rd)) && val[rd] == 2) {
+                return true;
+            }
+            continue;
         }
+        u32 w = 0; // registers this instruction may write
+        if (op == 18 && (ins & 1)) w = 0x1ff9u;                              // bl
+        else if (op == 31) w = (1u << rd) | (1u << ra);
+        else if (op == 20 || op == 21 || op == 23 || (op >= 24 && op <= 29)) w = 1u << ra;
+        else if ((op >= 7 && op <= 15) || (op >= 32 && op <= 35) || (op >= 40 && op <= 43) || op == 46) w = 1u << rd;
+        if (op == 33 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 47) w |= 1u << ra;
+        known &= ~w;
     }
-    return report;
+    return false;
+}
+
+__attribute_used__ u32 get_tvmode(); // below
+
+// Runs in place of the IPL's __VIInit(mode).
+static void keepon_low_viinit_guard(u32 mode) {
+    vu16 *vi = (vu16*)0xCC002000;
+    u16 dcr = vi[1];
+    u32 vi_mode = (mode >> 2) & 7;
+    bool progressive = (mode & 2) != 0;
+    bool non_interlaced = progressive || (mode & 1);
+    u32 format = (vi_mode == VI_PAL || vi_mode == VI_MPAL) ? vi_mode : VI_NTSC; // as __VIInit sets it
+    bool running = (dcr & 0x0001) && !(dcr & 0x0002);
+    bool same = running && ((dcr >> 8) & 3) == format && (((dcr >> 2) & 1) != 0) == non_interlaced &&
+                ((vi[54] & 1) != 0) == progressive;
+    if (same && keep_picture_on && diag_stage != 37) {
+        keepon_guard_report |= 1u << 4;
+        return; // already running in exactly this mode: no reset
+    }
+    keepon_guard_report |= 1u << 5;
+    ipl_low_viinit(mode);
+}
+
+static void keepon_install_viinit_guard(void) {
+    u32 *call = NULL;
+    for (u32 *p = (u32*)0x81300000; p < (u32*)0x81302000; p++) {
+        if (keepon_bl_target(p) == (u32*)get_tvmode) { call = p; break; }
+    }
+    if (call == NULL) return;
+    keepon_guard_report |= 1u << 0;
+
+    u32 *next = NULL;
+    for (u32 *p = call + 1; p < call + 12; p++) {
+        if (keepon_bl_target(p) != NULL) { next = p; break; }
+        if (*p == 0x4e800020) break;
+    }
+    if (next == NULL) return;
+    keepon_guard_report |= 1u << 1;
+
+    u32 *target = keepon_bl_target(next);
+    if ((u32)target < 0x81300000 || (u32)target >= 0x81400000) return;
+    if (!keepon_looks_like_viinit(target, &keepon_guard_report)) return;
+    keepon_guard_report |= 1u << 2;
+
+    ipl_low_viinit = (void (*)(u32))target;
+    keepon_patch_word(next, keepon_make_bl(next, keepon_low_viinit_guard));
+    keepon_guard_report |= 1u << 3;
 }
 
 __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
@@ -714,7 +740,7 @@ __attribute_used__ void pre_menu_init(int unk) {
         }
         if (i == 30 && diag_stage == 26) diag_freeze();
         if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);
-        if (i == 30 && diag_stage == 39) diag_stripes_over_picture(keepon_viinit_report, 10);
+        if (i == 30 && diag_stage == 39) diag_stripes_over_picture(keepon_guard_report, 10);
         if (tick_interval && i % tick_interval == 1) {
             Jac_PlaySe(sound_effect);
         }
@@ -731,7 +757,7 @@ __attribute_used__ void pre_menu_init(int unk) {
 
 __attribute_used__ void pre_main() {
     diag_save_good_video(); // the loader's video, for the diagnostic screens (cheap)
-    if (keep_picture_on && diag_stage != 37) keepon_viinit_report = keepon_patch_viinit();
+    if (keep_picture_on) keepon_install_viinit_guard(); // diag_stage 37: installed, but always resets
     if (diag_stage == 22) diag_freeze();
     if (diag_stage == 2) diag_halt(DIAG_YELLOW);
     OSReport("RUNNING BEFORE MAIN\n");
