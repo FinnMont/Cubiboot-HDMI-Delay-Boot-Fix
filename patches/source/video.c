@@ -351,7 +351,7 @@ static bool preboot_ipl_fb_region(u32 lines, u32 *start, u32 *len) {
 // Returns true when it changed the VI, in which case preboot_signal_end() must be
 // called before the IPL draws anything. On anything unexpected it changes nothing
 // and returns false, which leaves the delay working exactly as it did before.
-static bool preboot_begin(u32 vimode, u16 dispSizeY, bool handover_only) {
+bool preboot_signal_begin(u32 vimode, u16 dispSizeY) {
 	preboot_active = false;
 	preboot_handover = false;
 
@@ -400,7 +400,6 @@ static bool preboot_begin(u32 vimode, u16 dispSizeY, bool handover_only) {
 	u32 fb = 0;
 	u16 poff = 0;
 	preboot_handover = preboot_ipl_fb_region(lines, &fb_start, &fb_len);
-	if (handover_only && !preboot_handover) return false;
 	if (preboot_handover) {
 		// The IPL hasn't drawn anything yet; it renders its first frame over this.
 		u32 *p = (u32*)(fb_start | 0x80000000);
@@ -452,17 +451,6 @@ static bool preboot_begin(u32 vimode, u16 dispSizeY, bool handover_only) {
 	return true;
 }
 
-bool preboot_signal_begin(u32 vimode, u16 dispSizeY) {
-	return preboot_begin(vimode, dispSizeY, false);
-}
-
-// The same, but only when the IPL's own framebuffer can be cleared and handed over (see
-// above), so nothing has to be put back afterwards: once the IPL's picture is on, the IPL
-// itself carries it on.
-bool preboot_signal_begin_handover(u32 vimode, u16 dispSizeY) {
-	return preboot_begin(vimode, dispSizeY, true);
-}
-
 void preboot_signal_end(void) {
 	if (!preboot_active) return;
 	preboot_active = false;
@@ -488,6 +476,182 @@ void preboot_signal_end(void) {
 	_viReg[VIREG_BFBL_LO] = preboot_saved[8];
 	_viReg[VIREG_PICCONF] = preboot_saved[9];
 	if (irq_off) preboot_irq_restore(msr);
+}
+
+// ---------------------------------------------------------------------------------
+// Keeping the picture on through the IPL's own video setup (KunaiGC)
+//
+// keepon_irq() runs from Cubiboot's wrapper around the IPL's VI interrupt handler
+// (keep_picture_on in main.c), right after the IPL's handler has written its registers,
+// so still inside the vertical blanking. If the IPL has blanked the screen, the picture
+// goes straight back on: the same size and position as the IPL's own (undoing its
+// blanking, as preboot_signal_begin does), scanning one black line from Cubiboot's own
+// memory (stride 0). The IPL's framebuffer is never touched here: while the IPL is still
+// setting up it may be using that memory for something else. Whatever the IPL writes
+// next (blanking again, another framebuffer) is noted as the IPL's, and the black picture
+// put back.
+//
+// When the preboot hold starts, keepon_take_over() passes the picture on to it: the
+// IPL's framebuffer is cleared to black and the VI pointed back at it, without blanking in
+// between -- the hold's normal handover, so the IPL carries the picture on into the
+// animation. If that framebuffer isn't plainly the IPL's, the hold keeps scanning the
+// black line instead and preboot_signal_end() gives the IPL its registers back.
+// keepon_release() gives them back straight away, for a boot that never reaches the hold.
+//
+// The hold code above is left exactly as it was; the un-blanking arithmetic is repeated
+// here rather than shared.
+// ---------------------------------------------------------------------------------
+
+static bool keepon_holding = false;
+static bool keepon_line_ready = false;
+static u16 keepon_ipl[PREBOOT_NREGS];  // the IPL's own values, as it last wrote them
+static u16 keepon_ours[PREBOOT_NREGS]; // what Cubiboot wrote over them
+
+static s32 keepon_lines(const struct _timing *tm, u32 vimode, u16 dispSizeY) {
+	u32 nonInter = vimode & 0x03;
+	bool progressive = (nonInter == VI_PROGRESSIVE || nonInter == VI_3D);
+	s32 lines = progressive ? dispSizeY : dispSizeY / 2; // active lines per field
+	if (lines < 2 || lines > tm->acv) return -1;
+	return lines;
+}
+
+// VTR and the pre/post-blanking that switch a blanked picture of `lines` lines back on
+// (same arithmetic as preboot_begin). Out: VTR, PSB odd, PRB odd, PSB even, PRB even.
+static bool keepon_unblanked(const struct _timing *tm, s32 lines, const u16 *blanked, u16 *out) {
+	s32 min_prb = tm->prbOdd < tm->prbEven ? tm->prbOdd : tm->prbEven;
+	s32 min_psb = tm->psbOdd < tm->psbEven ? tm->psbOdd : tm->psbEven;
+	for (u32 split = 0; split < 2; split++) {
+		s32 to_prb = split == 0 ? 2 * lines - 2 : lines; // SDK, then libogc2
+		s32 to_psb = split == 0 ? 2 : lines;
+		s32 psb_odd = (s32)blanked[1] - to_psb;
+		s32 prb_odd = (s32)blanked[2] - to_prb;
+		s32 psb_even = (s32)blanked[3] - to_psb;
+		s32 prb_even = (s32)blanked[4] - to_prb;
+		if (prb_odd >= min_prb && prb_even >= min_prb && prb_odd <= 0x3ff && prb_even <= 0x3ff &&
+			psb_odd >= min_psb && psb_even >= min_psb && psb_odd <= 0x3ff && psb_even <= 0x3ff) {
+			out[0] = (u16)((lines << 4) | tm->equ);
+			out[1] = (u16)psb_odd;
+			out[2] = (u16)prb_odd;
+			out[3] = (u16)psb_even;
+			out[4] = (u16)prb_even;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void keepon_write_ipl_regs(void) {
+	for (u32 i = PREBOOT_NREGS; i-- > 0;) { // framebuffer first, VTR last
+		_viReg[preboot_regs[i]] = keepon_ipl[i];
+	}
+}
+
+void keepon_irq(u32 vimode, u16 dispSizeY) {
+	const struct _timing *tm = __gettiming(vimode);
+	if (tm == NULL) return;
+	u16 dcr = _viReg[VIREG_DCR];
+	if (!(dcr & 0x0001) || (dcr & 0x0002)) return;
+
+	u16 cur[PREBOOT_NREGS];
+	for (u32 i = 0; i < PREBOOT_NREGS; i++) cur[i] = _viReg[preboot_regs[i]];
+
+	if (keepon_holding) {
+		bool changed = false;
+		for (u32 i = 0; i < PREBOOT_NREGS; i++) {
+			if (cur[i] != keepon_ours[i]) {
+				keepon_ipl[i] = cur[i];
+				changed = true;
+			}
+		}
+		if (!changed) return;
+		if ((keepon_ipl[0] >> 4) != 0) {
+			// The IPL has switched its own picture on: give it its registers back.
+			keepon_write_ipl_regs();
+			keepon_holding = false;
+			return;
+		}
+	} else {
+		if ((cur[0] >> 4) != 0) return; // picture on, nothing to do
+		for (u32 i = 0; i < PREBOOT_NREGS; i++) keepon_ipl[i] = cur[i];
+	}
+
+	// Only act on exactly what we expect: the IPL's mode, blanked.
+	if ((keepon_ipl[0] & 0x0f) != tm->equ) return;
+	s32 lines = keepon_lines(tm, vimode, dispSizeY);
+	if (lines < 0) return;
+	u16 timing[5];
+	if (!keepon_unblanked(tm, lines, keepon_ipl, timing)) return;
+	u32 wpl = (keepon_ipl[9] >> 8) & 0x7f;
+	if (wpl == 0 || wpl * 32 > sizeof(preboot_black_line)) return;
+
+	if (!keepon_line_ready) {
+		for (u32 i = 0; i < sizeof(preboot_black_line) / sizeof(u32); i++) {
+			preboot_black_line[i] = VI_YUV_BLACK;
+		}
+		preboot_flush_dcache(preboot_black_line, sizeof(preboot_black_line));
+		keepon_line_ready = true;
+	}
+	u32 fb = (u32)preboot_black_line & 0x3fffffff; // physical address
+	u16 poff = 0;
+	if (fb >= 0x01000000) {
+		fb >>= 5;
+		poff = 1;
+	}
+
+	for (u32 i = 0; i < 5; i++) keepon_ours[i] = timing[i];
+	keepon_ours[5] = (poff << 12) | ((fb >> 16) & 0xff);
+	keepon_ours[6] = fb & 0xffff;
+	keepon_ours[7] = (fb >> 16) & 0xff;
+	keepon_ours[8] = fb & 0xffff;
+	keepon_ours[9] = keepon_ipl[9] & 0xff00; // the IPL's words per line, stride 0
+
+	for (u32 i = PREBOOT_NREGS; i-- > 0;) { // framebuffer first, VTR last
+		_viReg[preboot_regs[i]] = keepon_ours[i];
+	}
+	keepon_holding = true;
+}
+
+bool keepon_take_over(u32 vimode, u16 dispSizeY) {
+	if (!keepon_holding) return false;
+	keepon_holding = false;
+
+	preboot_timing = __gettiming(vimode);
+	s32 lines = preboot_timing ? keepon_lines(preboot_timing, vimode, dispSizeY) : -1;
+	if (lines < 0) {
+		keepon_write_ipl_regs();
+		return false;
+	}
+
+	for (u32 i = 0; i < PREBOOT_NREGS; i++) preboot_saved[i] = keepon_ipl[i];
+	u32 fb_start = 0, fb_len = 0;
+	preboot_handover = preboot_ipl_fb_region(lines, &fb_start, &fb_len);
+	preboot_active = true;
+	if (!preboot_handover) return true; // black line stays; preboot_signal_end() restores
+
+	// The IPL hasn't drawn anything yet; it renders its first frame over this.
+	u32 *p = (u32*)(fb_start | 0x80000000);
+	for (u32 i = 0; i < fb_len / 4; i++) {
+		p[i] = VI_YUV_BLACK;
+	}
+	preboot_flush_dcache(p, fb_len);
+
+	u32 msr;
+	bool irq_off = preboot_wait_field_start(&msr);
+	_viReg[VIREG_TFBL_HI] = keepon_ipl[5];
+	_viReg[VIREG_TFBL_LO] = keepon_ipl[6];
+	_viReg[VIREG_BFBL_HI] = keepon_ipl[7];
+	_viReg[VIREG_BFBL_LO] = keepon_ipl[8];
+	_viReg[VIREG_PICCONF] = keepon_ipl[9];
+	if (irq_off) preboot_irq_restore(msr);
+	return true;
+}
+
+void keepon_release(void) {
+	if (!keepon_holding) return;
+	keepon_holding = false;
+	u32 msr = preboot_irq_disable();
+	keepon_write_ipl_regs();
+	preboot_irq_restore(msr);
 }
 
 // ---------------------------------------------------------------------------------

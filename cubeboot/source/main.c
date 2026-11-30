@@ -377,9 +377,12 @@ int main(int argc, char **argv) {
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_ticks", settings.preboot_sound_ticks);
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_effect", settings.preboot_sound_effect);
     set_patch_value(symshdr, syment, symstringdata, "diag_stage", settings.diag_stage);
-    // KunaiGC: keep the picture on through the IPL's own video setup too (see
-    // keep_picture_on in the patches' main.c); diag_stage 7 leaves that out, to compare
-    set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && settings.diag_stage != 7);
+    // KunaiGC: keep the picture on through the IPL's own video setup too, in the same 480
+    // lines (see keep_picture_on and ipl_480_lines in the patches' main.c). diag_stage
+    // 7 leaves both out, 10 only the 480 lines, 11 only the picture, to compare.
+    u32 diag = settings.diag_stage;
+    set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && diag != 7 && diag != 11);
+    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && diag != 7 && diag != 10);
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -416,7 +419,9 @@ int main(int argc, char **argv) {
     //         colour screens show up at all)
     //   2-6   the IPL stops at a later point with that point's colour (see diag_stage in
     //         the patches' main.c)
-    //   7     don't keep the picture on inside the IPL (keep_picture_on), to compare
+    //   7     neither keep the picture on inside the IPL nor give it 480 lines
+    //   10    keep the picture on, but leave the IPL at 448 lines
+    //   11    give the IPL 480 lines, but don't keep the picture on
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {

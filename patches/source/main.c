@@ -78,16 +78,20 @@ __attribute_data__ u32 diag_stage = 0;
 // The TV locked onto that 480p at power-on, and it loses the signal -- and then takes
 // seconds to get its sound back -- whenever the console blanks the screen, because a
 // blanked VI sends no picture at all. The IPL blanks from its first video setup until the
-// first frame of the animation (the preboot hold only un-blanks after menu_init). So every
+// first frame of the animation (the preboot hold only un-blanks after menu_init). So each
 // time the IPL's VI interrupt handler has written the registers, Cubiboot checks whether
-// they're blanked and, if so, switches the picture on right away, in the same vertical
-// blanking interval, before any field goes out blank: the IPL's framebuffer is cleared to
-// black and handed over, exactly as the preboot hold does (preboot_signal_begin_handover).
+// they're blanked and, if so, switches a black picture back on in the same vertical
+// blanking interval, before any field goes out blank (keepon_irq in video.c). The preboot
+// hold then takes the picture over (keepon_take_over).
 //
 // To get in ahead of the IPL's first video setup, the IPL's __OSSetInterruptHandler is
 // replaced (patch.s): when the IPL installs its VI handler, Cubiboot's wrapper goes in its
-// place. It stops acting at the end of the preboot hold, from where the IPL's own picture
-// carries on.
+// place.
+//
+// ipl_480_lines: with force_progressive on a PAL IPL, use the full 480 lines instead of
+// 448, the same size and position as the KunaiGC's own 480p, so GCVideo doesn't re-time
+// its output (and the TV re-sync) when the IPL takes over.
+__attribute_data__ u32 ipl_480_lines = 0;
 __attribute_data__ u32 keep_picture_on = 0;
 __attribute_data__ static u32 keep_picture_active = 1;
 
@@ -99,9 +103,14 @@ __attribute_data__ static vi_irq_handler_t ipl_vi_handler = NULL;
 static void keep_picture_vi_handler(s16 interrupt, void *context) {
     if (ipl_vi_handler != NULL) ipl_vi_handler(interrupt, context);
     if (!keep_picture_on || !keep_picture_active || rmode == NULL) return;
-    u16 vtr = *(vu16*)0xCC002000;
-    if ((vtr >> 4) != 0) return; // picture on
-    preboot_signal_begin_handover(rmode->viTVMode, rmode->viHeight);
+    keepon_irq(rmode->viTVMode, rmode->viHeight);
+}
+
+// For a boot that never reaches the preboot hold: give the IPL its own registers back.
+static void keep_picture_stop(void) {
+    if (!keep_picture_active) return;
+    keep_picture_active = 0;
+    keepon_release();
 }
 
 __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
@@ -476,16 +485,22 @@ __attribute_used__ void pre_menu_init(int unk) {
     for (u32 i = 0; i < total_frames; i++) {
         VIWaitForRetrace();
         if (i == 1) {
-            holding_picture = preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
+            keep_picture_active = 0;
+            holding_picture = keepon_take_over(rmode->viTVMode, rmode->viHeight) ||
+                              preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
         }
         if (tick_interval && i % tick_interval == 1) {
             Jac_PlaySe(sound_effect);
         }
     }
+    if (keep_picture_active) {
+        // the hold was too short to take the picture over (preboot_delay_ms 0 or tiny)
+        keep_picture_active = 0;
+        holding_picture = keepon_take_over(rmode->viTVMode, rmode->viHeight);
+    }
     if (holding_picture) {
         preboot_signal_end();
     }
-    keep_picture_active = 0; // the IPL's own picture carries on from here
 }
 
 __attribute_used__ void pre_main() {
@@ -506,7 +521,7 @@ __attribute_used__ void pre_main() {
             rmode->viYOrigin = 16;
             rmode->viWidth = 640;
             rmode->viHeight = 448;
-            if (keep_picture_on) {
+            if (ipl_480_lines) {
                 // the full 480 lines, same size and position as the KunaiGC's own 480p,
                 // so GCVideo doesn't have to re-time its output when the IPL takes over
                 rmode->efbHeight = 240;
@@ -567,6 +582,7 @@ __attribute_used__ u32 bs2tick() {
     extern u32 stock_disc_mode;
 
     frame_count++;
+    if (frame_count == 1) keep_picture_stop(); // normally already done by the preboot hold
     if (diag_stage == 6 && frame_count >= 60) diag_halt(DIAG_WHITE);
     if (!completed_time && cube_state->cube_anim_done) {
         OSReport("FINISHED (%d frames)\n", frame_count);
@@ -604,6 +620,7 @@ __attribute_used__ u32 bs2tick() {
 }
 
 __attribute_used__ void bs2start() {
+    keep_picture_stop();
     OSReport("DONE\n");
 
     // Optional dwell before the game takes over, to recover the feeling of waiting for a

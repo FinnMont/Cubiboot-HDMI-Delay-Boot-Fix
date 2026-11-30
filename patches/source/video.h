@@ -7,8 +7,15 @@ void ogc__VIInit(u32 vimode);
 // IPL's video setup has reached the hardware (a retrace or two in), and end once the
 // wait is over; end is only needed when begin returned true.
 bool preboot_signal_begin(u32 vimode, u16 dispSizeY);
-bool preboot_signal_begin_handover(u32 vimode, u16 dispSizeY);
 void preboot_signal_end(void);
+
+// Keeping the picture on through the IPL's own video setup (see video.c): keepon_irq() from
+// the VI interrupt wrapper, keepon_take_over() as the preboot hold starts (true: the hold
+// has the picture, call preboot_signal_end() when it's over), keepon_release() if the
+// hold never comes.
+void keepon_irq(u32 vimode, u16 dispSizeY);
+bool keepon_take_over(u32 vimode, u16 dispSizeY);
+void keepon_release(void);
 
 
 // Diagnostics (see diag_stage in main.c): set up plain 480p showing one colour, then
