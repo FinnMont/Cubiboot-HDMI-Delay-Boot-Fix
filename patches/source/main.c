@@ -105,12 +105,15 @@ static const u8 diag_vi_group_regs[] = {
 __attribute_data__ static u32 diag_seen_vi_write = 0;
 
 // 36: what changed in the VI between get_tvmode and the IPL installing its VI handler (the
-// stretch where the TV loses the signal), as ten stripes: the eight register groups above,
+// stretch where the TV loses the signal), shown half a second into the preboot hold (once
+// the picture is stable again) as ten stripes (all red if nothing was recorded): the eight register groups above,
 // then 9 = the IPL had already installed an audio interrupt handler by then, 10 = the VI
 // is now interlaced (red = yes).
 __attribute_data__ static u16 diag_tvmode_regs[32];
 __attribute_data__ static u32 diag_tvmode_seen = 0;
 __attribute_data__ static u32 diag_audio_handler_seen = 0;
+__attribute_data__ static u32 diag_report_mask = 0;
+__attribute_data__ static u32 diag_report_ready = 0;
 
 static void diag_vi_snapshot(u16 *regs) {
     vu16 *vi = (vu16*)0xCC002000;
@@ -192,13 +195,15 @@ static void keep_picture_stop(void) {
 
 __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
     if (interrupt == 5 || interrupt == 7 || interrupt == 8) diag_audio_handler_seen = 1;
-    if (diag_stage == 36 && interrupt == OS_INTERRUPT_PI_VI && diag_tvmode_seen) {
+    if (diag_stage == 36 && interrupt == OS_INTERRUPT_PI_VI && diag_tvmode_seen && !diag_report_ready) {
+        // note what changed now, show it once the preboot hold has a stable picture on
         u16 now[32];
         diag_vi_snapshot(now);
         u32 mask = diag_vi_changed_groups(diag_tvmode_regs, now);
         if (diag_audio_handler_seen) mask |= 1u << 8;
         if (!((*(vu16*)0xCC002002) & 0x0004)) mask |= 1u << 9; // NIN clear: interlaced
-        diag_stripes_n(mask, 10);
+        diag_report_mask = mask;
+        diag_report_ready = 1;
     }
     if (diag_stage == 31 && interrupt == OS_INTERRUPT_PI_VI) diag_freeze();
     if (diag_stage == 33 && (interrupt == 5 || interrupt == 7 || interrupt == 8)) diag_freeze(); // DSP_AI, DSP_DSP, AI_AI
@@ -580,6 +585,7 @@ __attribute_used__ void pre_menu_init(int unk) {
                               preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
         }
         if (i == 30 && diag_stage == 26) diag_freeze();
+        if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);
         if (tick_interval && i % tick_interval == 1) {
             Jac_PlaySe(sound_effect);
         }

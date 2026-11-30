@@ -753,3 +753,40 @@ void diag_stripes_n(u32 changed_mask, u32 count) {
 	diag_show_line();
 	for (;;) {}
 }
+
+// Diagnostics: show the stripes over a picture that is already on and stable (the preboot
+// hold's), by pointing the VI at a line of stripes, stride 0, keeping the IPL's own timing.
+// Then stop for good. Returns only if the picture isn't on.
+void diag_stripes_over_picture(u32 changed_mask, u32 count) {
+	u32 msr = preboot_irq_disable();
+	if ((_viReg[VIREG_VTR] >> 4) == 0) { // blanked: nothing to show the stripes in
+		preboot_irq_restore(msr);
+		return;
+	}
+	*(vu16*)0xCC005036 &= 0x7fff;
+
+	if (count < 1) count = 1;
+	if (count > 10) count = 10;
+	u32 wpl = (_viReg[VIREG_PICCONF] >> 8) & 0x7f; // the IPL's words (32 bytes) per line
+	if (wpl == 0 || wpl * 8 > sizeof(diag_line) / sizeof(diag_line[0])) wpl = 40;
+	u32 line_words = wpl * 8; // u32 words, two pixels each
+	const u32 words = line_words / count;
+	const u32 red = 0x515A51F0, green = 0x91369122, black = VI_YUV_BLACK;
+	for (u32 w = 0; w < sizeof(diag_line) / sizeof(diag_line[0]); w++) {
+		u32 stripe = w / words;
+		u32 within = w % words;
+		if (w >= line_words || stripe >= count || within + 3 >= words) diag_line[w] = black;
+		else diag_line[w] = (changed_mask & (1u << stripe)) ? red : green;
+	}
+	preboot_flush_dcache(diag_line, sizeof(diag_line));
+
+	u32 fb = (u32)diag_line & 0x3fffffff; // physical, below 16 MiB
+	u16 picconf = _viReg[VIREG_PICCONF];
+	_viReg[VIREG_TFBL_HI] = (u16)((_viReg[VIREG_TFBL_HI] & 0x0f00) | ((fb >> 16) & 0xff)); // keep XOF, no POFF
+	_viReg[VIREG_TFBL_LO] = (u16)(fb & 0xffff);
+	_viReg[VIREG_BFBL_HI] = (u16)((fb >> 16) & 0xff);
+	_viReg[VIREG_BFBL_LO] = (u16)(fb & 0xffff);
+	_viReg[VIREG_PICCONF] = (u16)(picconf & 0xff00); // stride 0
+
+	for (;;) {}
+}
