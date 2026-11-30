@@ -680,6 +680,27 @@ void diag_save_good_video(void) {
 	diag_good_saved = true;
 }
 
+// KunaiGC: VIInit writes the IPL's own vertical settings (VTR and the pre/post-blanking)
+// straight to the VI, before the IPL's VI interrupt handler -- and with it Cubiboot's
+// wrapper (keepon_irq) -- is installed, and the TV loses the signal over it. This puts
+// those registers back to what the VI had as the IPL started (saved by
+// diag_save_good_video from pre_main: the loader's 480p picture, which the TV has locked
+// onto), straight away, from the moment VIInit installs its handler. Only acts if the
+// saved picture was on and the registers have changed.
+bool keepon_undo_vertical(void) {
+	if (!diag_good_saved || (diag_good_regs[VIREG_VTR] >> 4) == 0) return false;
+	static const u8 vertical[] = { VIREG_PSB_ODD, VIREG_PRB_ODD, VIREG_PSB_EVEN, VIREG_PRB_EVEN, VIREG_VTR };
+	bool changed = false;
+	for (u32 i = 0; i < sizeof(vertical); i++) {
+		if (_viReg[vertical[i]] != diag_good_regs[vertical[i]]) changed = true;
+	}
+	if (!changed) return false;
+	u32 msr = preboot_irq_disable();
+	for (u32 i = 0; i < sizeof(vertical); i++) _viReg[vertical[i]] = diag_good_regs[vertical[i]];
+	preboot_irq_restore(msr);
+	return true;
+}
+
 // Show diag_line on every line (stride 0). No reset: the saved timing is written back only
 // where it differs from what the VI has now, then the framebuffer and picture registers,
 // and the display configuration and clock last.

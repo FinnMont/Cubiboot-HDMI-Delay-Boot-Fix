@@ -425,6 +425,8 @@ int main(int argc, char **argv) {
     //   22-26 freeze the IPL at a given point without touching video or sound (see the
     //         patches' main.c)
     //   31-35 freeze it / report on what it does between get_tvmode and pre_thread_init
+    //   36    report what VIInit changes, shown during the preboot hold
+    //   37    leave out putting VIInit's vertical settings straight back, to compare
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {

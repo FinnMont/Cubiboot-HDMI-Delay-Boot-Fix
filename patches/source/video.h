@@ -25,3 +25,4 @@ void diag_stripes(u32 changed_mask);
 void diag_stripes_n(u32 changed_mask, u32 count);
 void diag_save_good_video(void);
 void diag_stripes_over_picture(u32 changed_mask, u32 count);
+bool keepon_undo_vertical(void);
