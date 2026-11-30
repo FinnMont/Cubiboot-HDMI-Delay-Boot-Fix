@@ -201,6 +201,15 @@ void load_settings() {
         settings.preboot_sound_ticks = preboot_sound_ticks;
     }
 
+    // diagnostics: hand the IPL 480p and stop at a given point (see main.c), 0 = off
+    u32 diag_stage = 0;
+    if (!ini_sget(conf, "cubeboot", "diag_stage", "%u", &diag_stage)) {
+        settings.diag_stage = 0;
+    } else {
+        iprintf("Found diag_stage = %u\n", diag_stage);
+        settings.diag_stage = diag_stage;
+    }
+
     // which UI sound -- only the IPL menu sounds cubiboot already uses
     static const struct { const char *name; u32 id; } preboot_sounds[] = {
         { "tick",          0x0b }, // cursor move

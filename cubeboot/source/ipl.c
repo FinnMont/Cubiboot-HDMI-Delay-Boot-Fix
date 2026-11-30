@@ -94,8 +94,8 @@ void post_ipl_loaded() {
     if (current_bios->type == IPL_PAL && VIDEO_GetCurrentTvMode() == VI_NTSC) {
         GXRModeObj *pal_mode = current_bios->version == IPL_PAL_11 ? &TVPal528IntDf : &TVMpal480IntDf;
         loader_handoff_mode = pal_mode;
-        // When the loader is keeping a KunaiGC's 480p, main.c switches to this mode itself,
-        // right before the IPL starts (see loader_keeps_running_video).
+        // When the loader is keeping a KunaiGC's 480p it stays there and hands the IPL 480p
+        // (see loader_keeps_running_video in main.c).
         if (loader_keeps_running_video) return;
 
         iprintf("Switching to VI to PAL\n");

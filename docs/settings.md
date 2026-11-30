@@ -121,11 +121,10 @@ mode yet when the wait starts, the wait still happens but without the picture.
 The loader keeps the screen blanked while it works. Error and crash screens still switch the
 picture on.
 
-On a KunaiGC, the chip's own loader has already switched the console to 480p by the time
-cubiboot starts. The loader stays in that exact mode, so the TV keeps the signal it locked
-onto at power-on instead of losing it to a mode change for as long as the loader works. It
-only switches to the interlaced mode the IPL has to be handed right before the IPL starts,
-so the TV drops the signal for a moment, just before the black hold.
+On a KunaiGC, the chip's own loader has already switched the console to 480p, with a
+picture on, by the time cubiboot starts, and the TV has locked onto it. The loader stays in
+that exact mode with a black picture (a blanked screen sends no picture at all, which a TV
+treats as losing the signal) and hands the IPL 480p as it is.
 
 ## `preboot_sound_ticks` and `preboot_sound_effect`
 

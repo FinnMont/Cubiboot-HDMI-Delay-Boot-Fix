@@ -477,3 +477,43 @@ void preboot_signal_end(void) {
 	_viReg[VIREG_PICCONF] = preboot_saved[9];
 	if (irq_off) preboot_irq_restore(msr);
 }
+
+// ---------------------------------------------------------------------------------
+// Diagnostics: stop here and fill the screen with one colour
+//
+// For finding how far the IPL gets when it is handed 480p (see diag_stage in main.c).
+// Whatever state the VI is in, this sets it up from scratch in plain 480p, scans one
+// line of the colour for every line (stride 0), and then stops the console for good:
+// interrupts off, audio DMA off, an endless loop. The screen keeps showing the colour
+// until the console is switched off.
+// ---------------------------------------------------------------------------------
+
+static u32 diag_line[512] __attribute__((aligned(32))); // 2 KiB, one 640-pixel line fits
+
+void diag_halt(u32 yuv_color) {
+	preboot_irq_disable();
+	*(vu16*)0xCC005036 &= 0x7fff; // audio DMA off, so whatever was playing doesn't loop
+
+	for (u32 i = 0; i < sizeof(diag_line) / sizeof(diag_line[0]); i++) diag_line[i] = yuv_color;
+	preboot_flush_dcache(diag_line, sizeof(diag_line));
+
+	ogc__VIInit(VI_TVMODE_NTSC_PROG); // reset, 480p timing, enabled, blanked
+	const struct _timing *tm = __gettiming(VI_TVMODE_NTSC_PROG);
+
+	u32 addr = ((u32)diag_line & 0x3fffffff) >> 5; // in 32-byte units (POFF), MEM1 is above 16 MiB here
+	_viReg[VIREG_TFBL_HI] = (u16)((1 << 12) | ((addr >> 16) & 0xff));
+	_viReg[VIREG_TFBL_LO] = (u16)(addr & 0xffff);
+	_viReg[VIREG_BFBL_HI] = (u16)((1 << 12) | ((addr >> 16) & 0xff));
+	_viReg[VIREG_BFBL_LO] = (u16)(addr & 0xffff);
+	_viReg[VIREG_PICCONF] = (u16)(40 << 8); // 40 x 32 bytes per line, stride 0
+	_viReg[37] = 0; // horizontal scaler off
+
+	// un-blank: the whole field is picture (blanking counts are in half-lines)
+	_viReg[VIREG_PSB_ODD] = tm->psbOdd;
+	_viReg[VIREG_PRB_ODD] = tm->prbOdd;
+	_viReg[VIREG_PSB_EVEN] = tm->psbEven;
+	_viReg[VIREG_PRB_EVEN] = tm->prbEven;
+	_viReg[VIREG_VTR] = (u16)((tm->acv << 4) | tm->equ);
+
+	for (;;) {}
+}

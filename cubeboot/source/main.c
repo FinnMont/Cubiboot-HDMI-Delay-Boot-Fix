@@ -59,11 +59,12 @@ extern const void _end;
 void *xfb;
 GXRModeObj *rmode;
 
-// KunaiGC: the chip's own loader leaves the console in 480p. Switching to the console's
-// interlaced mode as the loader starts (as on PicoBoot) makes the TV lose that signal for
-// the whole time the loader works. Instead the loader stays in the mode that is already
-// running (blanked, which doesn't change the mode), and only switches to the interlaced
-// mode the IPL has to be handed (it hangs on 480p) right before the IPL starts.
+// KunaiGC: the chip's own loader leaves the console in 480p with a picture on, and the TV
+// has locked onto it by the time cubiboot starts. A TV / HDMI adapter loses the signal not
+// only when the mode changes but also when the console blanks (no active lines at all, so
+// GCVideo sends no picture), so the loader keeps that exact mode with a black picture on,
+// and hands it to the IPL as it is. (Handing the IPL 480p this way works -- tested on a
+// PAL 1.0 console with a KunaiGC.)
 bool loader_keeps_running_video = false;
 GXRModeObj *loader_handoff_mode;   // the interlaced mode the IPL is handed (ipl.c may change it)
 
@@ -168,11 +169,10 @@ int main(int argc, char **argv) {
 	VIDEO_Configure(rmode);
 	VIDEO_SetNextFramebuffer(xfb);
     VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-	// Keep the screen blanked: the loader shows nothing. Blanking doesn't change the video
-	// mode, so when the loader stays in the mode that is already running (see
-	// loader_keeps_running_video) the TV keeps the signal it has. Error and crash screens
-	// switch the picture on themselves (see halt.c).
-	VIDEO_SetBlack(TRUE);
+	// The loader shows nothing: a blanked screen, or, when it keeps a KunaiGC's 480p (see
+	// loader_keeps_running_video), a black picture, so the TV keeps the signal it already
+	// has. Error and crash screens switch the picture on themselves (see halt.c).
+	VIDEO_SetBlack(!loader_keeps_running_video);
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
     if ((rmode->viTVMode & 0x03) != VI_INTERLACE) {
@@ -376,6 +376,7 @@ int main(int argc, char **argv) {
     set_patch_value(symshdr, syment, symstringdata, "postboot_delay_ms", settings.postboot_delay_ms);
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_ticks", settings.preboot_sound_ticks);
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_effect", settings.preboot_sound_effect);
+    set_patch_value(symshdr, syment, symstringdata, "diag_stage", settings.diag_stage);
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -406,8 +407,22 @@ int main(int argc, char **argv) {
     // unmount_current_device();
 
 #ifdef VIDEO_ENABLE
-    // as late as possible, so the TV keeps the 480p signal for as long as possible
-    if (loader_keeps_running_video) {
+    // Diagnostics (diag_stage in config.ini, 0 = off): find out how far the IPL gets when
+    // it is handed the 480p the loader is keeping.
+    //   1     stop here, before the IPL starts, with the screen red (checks that the
+    //         colour screens show up at all)
+    //   2-6   the IPL stops at a later point with that point's colour (see diag_stage in
+    //         the patches' main.c)
+    //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
+    //         did, to compare
+    if (settings.diag_stage == 1) {
+        VIDEO_SetNextFramebuffer(xfb);
+        VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_RED);
+        VIDEO_SetBlack(FALSE);
+        VIDEO_Flush();
+        for (;;) VIDEO_WaitVSync();
+    }
+    if (loader_keeps_running_video && settings.diag_stage == 8) {
         loader_switch_to_handoff_mode();
     }
     VIDEO_WaitVSync();

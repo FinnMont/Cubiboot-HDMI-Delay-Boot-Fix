@@ -9,3 +9,7 @@ void ogc__VIInit(u32 vimode);
 bool preboot_signal_begin(u32 vimode, u16 dispSizeY);
 void preboot_signal_end(void);
 
+
+// Diagnostics (see diag_stage in main.c): set up plain 480p showing one colour, then
+// stop the console for good.
+void diag_halt(u32 yuv_color);

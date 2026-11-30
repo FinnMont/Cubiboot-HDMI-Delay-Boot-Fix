@@ -60,6 +60,16 @@ __attribute_data__ u32 preboot_delay_ms = 0;
 __attribute_data__ u32 postboot_delay_ms = 0;
 __attribute_data__ u32 preboot_sound_ticks = 0;     // play a console UI sound N times during the hold, 0 = off
 __attribute_data__ u32 preboot_sound_effect = 0x0b; // which one (IPL sound effect id), default the cursor tick
+
+// Diagnostics, from diag_stage in config.ini (0 = off). 1 to 6 stop the boot at one point
+// and fill the screen with that point's colour, to show how far the IPL gets when the
+// loader hands it 480p: 1 is handled by the loader, the rest here.
+__attribute_data__ u32 diag_stage = 0;
+#define DIAG_YELLOW  0xD210D292 // 2: the IPL has started (pre_main)
+#define DIAG_GREEN   0x91369122 // 3: it has picked its video mode (get_tvmode, PAL IPLs)
+#define DIAG_BLUE    0x29F0296E // 4: it is starting its threads (pre_thread_init)
+#define DIAG_MAGENTA 0x6ACA6ADE // 5: it has reached the black hold (pre_menu_init)
+#define DIAG_WHITE   0xEB80EB80 // 6: its main loop has run for a second (bs2tick)
 extern void (*Jac_PlaySe)(u32);                     // the IPL's sound effect player (reloc, see menu.c)
 __attribute_data__ u64 completed_time = 0;
 
@@ -334,6 +344,7 @@ __attribute_used__ char* resolve_default_folder() {
 }
 
 __attribute_used__ void pre_thread_init() {
+    if (diag_stage == 4) diag_halt(DIAG_BLUE);
     dolphin_ARAMInit();
     orig_thread_init();
 
@@ -378,6 +389,7 @@ __attribute_used__ void pre_thread_init() {
 }
 
 __attribute_used__ void pre_menu_init(int unk) {
+    if (diag_stage == 5) diag_halt(DIAG_MAGENTA);
     menu_init(unk);
 
     // change default menu
@@ -429,6 +441,7 @@ __attribute_used__ void pre_menu_init(int unk) {
 }
 
 __attribute_used__ void pre_main() {
+    if (diag_stage == 2) diag_halt(DIAG_YELLOW);
     OSReport("RUNNING BEFORE MAIN\n");
 
     OSReport("efbHeight = %u\n", rmode->efbHeight);
@@ -489,6 +502,7 @@ __attribute_used__ void pre_main() {
 }
 
 __attribute_used__ u32 get_tvmode() {
+    if (diag_stage == 3) diag_halt(DIAG_GREEN);
     return rmode->viTVMode;
 }
 
@@ -497,6 +511,7 @@ __attribute_used__ u32 bs2tick() {
     extern u32 stock_disc_mode;
 
     frame_count++;
+    if (diag_stage == 6 && frame_count >= 60) diag_halt(DIAG_WHITE);
     if (!completed_time && cube_state->cube_anim_done) {
         OSReport("FINISHED (%d frames)\n", frame_count);
         completed_time = gettime();
