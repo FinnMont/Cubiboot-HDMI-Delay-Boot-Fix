@@ -351,7 +351,7 @@ static bool preboot_ipl_fb_region(u32 lines, u32 *start, u32 *len) {
 // Returns true when it changed the VI, in which case preboot_signal_end() must be
 // called before the IPL draws anything. On anything unexpected it changes nothing
 // and returns false, which leaves the delay working exactly as it did before.
-bool preboot_signal_begin(u32 vimode, u16 dispSizeY) {
+static bool preboot_begin(u32 vimode, u16 dispSizeY, bool handover_only) {
 	preboot_active = false;
 	preboot_handover = false;
 
@@ -400,6 +400,7 @@ bool preboot_signal_begin(u32 vimode, u16 dispSizeY) {
 	u32 fb = 0;
 	u16 poff = 0;
 	preboot_handover = preboot_ipl_fb_region(lines, &fb_start, &fb_len);
+	if (handover_only && !preboot_handover) return false;
 	if (preboot_handover) {
 		// The IPL hasn't drawn anything yet; it renders its first frame over this.
 		u32 *p = (u32*)(fb_start | 0x80000000);
@@ -449,6 +450,17 @@ bool preboot_signal_begin(u32 vimode, u16 dispSizeY) {
 
 	preboot_active = true;
 	return true;
+}
+
+bool preboot_signal_begin(u32 vimode, u16 dispSizeY) {
+	return preboot_begin(vimode, dispSizeY, false);
+}
+
+// The same, but only when the IPL's own framebuffer can be cleared and handed over (see
+// above), so nothing has to be put back afterwards: once the IPL's picture is on, the IPL
+// itself carries it on.
+bool preboot_signal_begin_handover(u32 vimode, u16 dispSizeY) {
+	return preboot_begin(vimode, dispSizeY, true);
 }
 
 void preboot_signal_end(void) {

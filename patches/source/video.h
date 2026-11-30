@@ -7,6 +7,7 @@ void ogc__VIInit(u32 vimode);
 // IPL's video setup has reached the hardware (a retrace or two in), and end once the
 // wait is over; end is only needed when begin returned true.
 bool preboot_signal_begin(u32 vimode, u16 dispSizeY);
+bool preboot_signal_begin_handover(u32 vimode, u16 dispSizeY);
 void preboot_signal_end(void);
 
 

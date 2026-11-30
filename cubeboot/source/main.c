@@ -377,6 +377,9 @@ int main(int argc, char **argv) {
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_ticks", settings.preboot_sound_ticks);
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_effect", settings.preboot_sound_effect);
     set_patch_value(symshdr, syment, symstringdata, "diag_stage", settings.diag_stage);
+    // KunaiGC: keep the picture on through the IPL's own video setup too (see
+    // keep_picture_on in the patches' main.c); diag_stage 7 leaves that out, to compare
+    set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && settings.diag_stage != 7);
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -413,6 +416,7 @@ int main(int argc, char **argv) {
     //         colour screens show up at all)
     //   2-6   the IPL stops at a later point with that point's colour (see diag_stage in
     //         the patches' main.c)
+    //   7     don't keep the picture on inside the IPL (keep_picture_on), to compare
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {

@@ -130,4 +130,9 @@ patch_inst_pal "_patch_menu_alpha_setup" 0x81312c3c 0x81312284 0x81312d7c bl pre
 patch_inst_pal "_fix_video_mode_init" 0x81300520 0x81300520 0x81300610 bl get_tvmode
 
 patch_inst_global "_patch_pre_main" 0x81300090 bl pre_main
+
+// Every __OSSetInterruptHandler goes through Cubiboot's, which slips a wrapper in front of
+// the IPL's VI handler on a KunaiGC (see keep_picture_on in main.c).
+patch_inst_ntsc "_wrap_set_interrupt_handler" 0x813361fc 0x8135bcbc 0x8135ffb4 0x8135ffb4 b keep_picture_set_interrupt_handler
+patch_inst_pal "_wrap_set_interrupt_handler" 0x8135f29c 0x8135bbdc 0x8136332c b keep_picture_set_interrupt_handler
 patch_inst_global "_patch_ignore_args" 0x81300024  li r5, 0x0

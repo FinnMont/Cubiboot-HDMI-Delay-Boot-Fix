@@ -124,7 +124,11 @@ picture on.
 On a KunaiGC, the chip's own loader has already switched the console to 480p, with a
 picture on, by the time cubiboot starts, and the TV has locked onto it. The loader stays in
 that exact mode with a black picture (a blanked screen sends no picture at all, which a TV
-treats as losing the signal) and hands the IPL 480p as it is.
+treats as losing the signal) and hands the IPL 480p as it is. Inside the IPL, which blanks
+the screen while it sets its video up, Cubiboot switches the black picture back on in the
+same instant, and with `force_progressive` on a PAL IPL the boot animation then uses the
+full 480 lines (instead of 448), the same size as the KunaiGC's picture. So the TV should
+lock on once, at power-on, and keep the signal into the animation.
 
 ## `preboot_sound_ticks` and `preboot_sound_effect`
 

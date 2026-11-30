@@ -70,6 +70,53 @@ __attribute_data__ u32 diag_stage = 0;
 #define DIAG_BLUE    0x29F0296E // 4: it is starting its threads (pre_thread_init)
 #define DIAG_MAGENTA 0x6ACA6ADE // 5: it has reached the black hold (pre_menu_init)
 #define DIAG_WHITE   0xEB80EB80 // 6: its main loop has run for a second (bs2tick)
+
+// KunaiGC: keep the picture on through the IPL's own video setup (set by the loader when
+// it hands the IPL the 480p a KunaiGC's own loader started; see loader_keeps_running_video
+// in the loader's main.c).
+//
+// The TV locked onto that 480p at power-on, and it loses the signal -- and then takes
+// seconds to get its sound back -- whenever the console blanks the screen, because a
+// blanked VI sends no picture at all. The IPL blanks from its first video setup until the
+// first frame of the animation (the preboot hold only un-blanks after menu_init). So every
+// time the IPL's VI interrupt handler has written the registers, Cubiboot checks whether
+// they're blanked and, if so, switches the picture on right away, in the same vertical
+// blanking interval, before any field goes out blank: the IPL's framebuffer is cleared to
+// black and handed over, exactly as the preboot hold does (preboot_signal_begin_handover).
+//
+// To get in ahead of the IPL's first video setup, the IPL's __OSSetInterruptHandler is
+// replaced (patch.s): when the IPL installs its VI handler, Cubiboot's wrapper goes in its
+// place. It stops acting at the end of the preboot hold, from where the IPL's own picture
+// carries on.
+__attribute_data__ u32 keep_picture_on = 0;
+__attribute_data__ static u32 keep_picture_active = 1;
+
+typedef void (*vi_irq_handler_t)(s16 interrupt, void *context);
+#define OS_INTERRUPT_PI_VI 24
+#define OS_INTERRUPT_HANDLER_TABLE ((vi_irq_handler_t*)0x80003040)
+__attribute_data__ static vi_irq_handler_t ipl_vi_handler = NULL;
+
+static void keep_picture_vi_handler(s16 interrupt, void *context) {
+    if (ipl_vi_handler != NULL) ipl_vi_handler(interrupt, context);
+    if (!keep_picture_on || !keep_picture_active || rmode == NULL) return;
+    u16 vtr = *(vu16*)0xCC002000;
+    if ((vtr >> 4) != 0) return; // picture on
+    preboot_signal_begin_handover(rmode->viTVMode, rmode->viHeight);
+}
+
+__attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
+    vi_irq_handler_t *table = OS_INTERRUPT_HANDLER_TABLE;
+    vi_irq_handler_t old = table[interrupt];
+    if (interrupt == OS_INTERRUPT_PI_VI && keep_picture_on && handler != NULL && handler != keep_picture_vi_handler) {
+        if (old == keep_picture_vi_handler) old = ipl_vi_handler;
+        ipl_vi_handler = handler;
+        table[interrupt] = keep_picture_vi_handler;
+        return old;
+    }
+    if (old == keep_picture_vi_handler) old = ipl_vi_handler;
+    table[interrupt] = handler;
+    return old;
+}
 extern void (*Jac_PlaySe)(u32);                     // the IPL's sound effect player (reloc, see menu.c)
 __attribute_data__ u64 completed_time = 0;
 
@@ -438,6 +485,7 @@ __attribute_used__ void pre_menu_init(int unk) {
     if (holding_picture) {
         preboot_signal_end();
     }
+    keep_picture_active = 0; // the IPL's own picture carries on from here
 }
 
 __attribute_used__ void pre_main() {
@@ -458,6 +506,14 @@ __attribute_used__ void pre_main() {
             rmode->viYOrigin = 16;
             rmode->viWidth = 640;
             rmode->viHeight = 448;
+            if (keep_picture_on) {
+                // the full 480 lines, same size and position as the KunaiGC's own 480p,
+                // so GCVideo doesn't have to re-time its output when the IPL takes over
+                rmode->efbHeight = 240;
+                rmode->xfbHeight = 480;
+                rmode->viYOrigin = 0;
+                rmode->viHeight = 480;
+            }
         }
 
         // sample points arranged in increasing Y order
