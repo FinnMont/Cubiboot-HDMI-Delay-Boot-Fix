@@ -74,6 +74,8 @@ __attribute_data__ u32 diag_stage = 0;
 // 48: half a second into the hold, show as hex what the picture-keeping did and the VI at
 // a few points (keepon_diag_report in video.c). 49: leave the picture alone in the hold --
 // no takeover, no un-blanking -- so the IPL switches its own picture on for the animation.
+// 50: as 49, with the IPL drawing the KunaiGC's full 480 lines (ipl_480_lines, set by the
+// loader). 51: the normal preboot hold, with the IPL drawing 480 lines.
 //
 // 22 to 30 stop the boot at the same kind of points, but freeze it as it is -- no colour,
 // video and sound left exactly as they are -- to see at which point the TV loses the
@@ -814,7 +816,7 @@ __attribute_used__ void pre_menu_init(int unk) {
             // clearing it; 47: stop inside the takeover before it does anything
             keepon_diag = diag_stage == 45 ? 1 : diag_stage == 46 ? 2 : diag_stage == 47 ? 3 : 0;
             if (diag_stage == 48) keepon_diag_snap(4);
-            if (diag_stage != 49) {
+            if (diag_stage != 49 && diag_stage != 50) {
                 keep_picture_active = 0;
                 diag48_took = keepon_take_over(rmode->viTVMode, rmode->viHeight);
                 diag48_began = !diag48_took && preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
@@ -846,7 +848,7 @@ __attribute_used__ void pre_menu_init(int unk) {
             Jac_PlaySe(sound_effect);
         }
     }
-    if (keep_picture_active && diag_stage != 49) {
+    if (keep_picture_active && diag_stage != 49 && diag_stage != 50) {
         // the hold was too short to take the picture over (preboot_delay_ms 0 or tiny)
         keep_picture_active = 0;
         holding_picture = keepon_take_over(rmode->viTVMode, rmode->viHeight);

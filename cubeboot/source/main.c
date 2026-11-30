@@ -383,7 +383,7 @@ int main(int argc, char **argv) {
     // leaves both out.
     u32 diag = settings.diag_stage;
     set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && diag != 7 && diag != 11);
-    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && diag == 11);
+    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || diag == 50 || diag == 51));
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -435,6 +435,8 @@ int main(int argc, char **argv) {
     //   45-47 split the preboot hold's takeover of the picture (see the patches' main.c)
     //   48    report, as hex, what the picture-keeping did and the VI at a few points
     //   49    leave the picture alone in the preboot hold (the IPL switches it on itself)
+    //   50    as 49, with the IPL drawing the KunaiGC's full 480 lines (ipl_480_lines)
+    //   51    the normal preboot hold, with the IPL drawing 480 lines
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {
