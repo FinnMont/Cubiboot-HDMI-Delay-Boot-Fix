@@ -21,3 +21,4 @@ void keepon_release(void);
 // Diagnostics (see diag_stage in main.c): set up plain 480p showing one colour, then
 // stop the console for good.
 void diag_halt(u32 yuv_color);
+void diag_stripes(u32 changed_mask);

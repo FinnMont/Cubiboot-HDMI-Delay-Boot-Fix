@@ -82,6 +82,47 @@ static void diag_freeze(void) {
     for (;;) {}
 }
 
+// 31 to 35 split the stretch between get_tvmode and pre_thread_init by what the IPL does:
+//   31  freeze as it installs its VI interrupt handler (the end of VIInit)
+//   32  freeze straight after its first write to the VI registers (keep_picture_on has
+//       done its part by then)
+//   33  freeze as it installs its audio interrupt handlers (AI / DSP, sound system start)
+//   35  at its first write to the VI registers, show which groups it changed as eight
+//       stripes (diag_stripes): DCR, VTR, horizontal timing, vertical blanking, burst
+//       blanking, framebuffer, picture config + scaler, VI clock
+// The VI ones need the VI handler wrapper, so they work while keep_picture_on is set.
+#define DIAG_VI_GROUPS 8
+static const u8 diag_vi_group_regs[] = {
+    1, 1,  // group 0: DCR
+    0, 1,  // group 1: VTR
+    2, 4,  // group 2: horizontal timing, regs 2-5
+    6, 4,  // group 3: vertical pre/post blanking, regs 6-9
+    10, 4, // group 4: burst blanking, regs 10-13
+    14, 8, // group 5: framebuffers, regs 14-21
+    36, 2, // group 6: picture config and horizontal scaler, regs 36-37
+    54, 1, // group 7: VI clock
+};
+__attribute_data__ static u32 diag_seen_vi_write = 0;
+
+static void diag_vi_snapshot(u16 *regs) {
+    vu16 *vi = (vu16*)0xCC002000;
+    for (u32 g = 0, k = 0; g < DIAG_VI_GROUPS; g++) {
+        u32 first = diag_vi_group_regs[g * 2], count = diag_vi_group_regs[g * 2 + 1];
+        for (u32 r = 0; r < count; r++) regs[k++] = vi[first + r];
+    }
+}
+
+static u32 diag_vi_changed_groups(const u16 *before, const u16 *after) {
+    u32 mask = 0;
+    for (u32 g = 0, k = 0; g < DIAG_VI_GROUPS; g++) {
+        u32 count = diag_vi_group_regs[g * 2 + 1];
+        for (u32 r = 0; r < count; r++, k++) {
+            if (before[k] != after[k]) mask |= 1u << g;
+        }
+    }
+    return mask;
+}
+
 // KunaiGC: keep the picture on through the IPL's own video setup (set by the loader when
 // it hands the IPL the 480p a KunaiGC's own loader started; see loader_keeps_running_video
 // in the loader's main.c).
@@ -112,9 +153,26 @@ typedef void (*vi_irq_handler_t)(s16 interrupt, void *context);
 __attribute_data__ static vi_irq_handler_t ipl_vi_handler = NULL;
 
 static void keep_picture_vi_handler(s16 interrupt, void *context) {
+    u16 diag_before[32], diag_after[32]; // 25 registers in the groups
+    bool diag_watch = (diag_stage == 32 || diag_stage == 35) && !diag_seen_vi_write;
+    if (diag_watch) diag_vi_snapshot(diag_before);
+
     if (ipl_vi_handler != NULL) ipl_vi_handler(interrupt, context);
-    if (!keep_picture_on || !keep_picture_active || rmode == NULL) return;
-    keepon_irq(rmode->viTVMode, rmode->viHeight);
+
+    if (diag_watch) {
+        diag_vi_snapshot(diag_after);
+        u32 changed = diag_vi_changed_groups(diag_before, diag_after);
+        if (changed) {
+            diag_seen_vi_write = 1;
+            if (diag_stage == 35) diag_stripes(changed);
+        }
+    }
+
+    if (keep_picture_on && keep_picture_active && rmode != NULL) {
+        keepon_irq(rmode->viTVMode, rmode->viHeight);
+    }
+
+    if (diag_stage == 32 && diag_seen_vi_write) diag_freeze();
 }
 
 // For a boot that never reaches the preboot hold: give the IPL its own registers back.
@@ -125,6 +183,8 @@ static void keep_picture_stop(void) {
 }
 
 __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
+    if (diag_stage == 31 && interrupt == OS_INTERRUPT_PI_VI) diag_freeze();
+    if (diag_stage == 33 && (interrupt == 5 || interrupt == 7 || interrupt == 8)) diag_freeze(); // DSP_AI, DSP_DSP, AI_AI
     vi_irq_handler_t *table = OS_INTERRUPT_HANDLER_TABLE;
     vi_irq_handler_t old = table[interrupt];
     if (interrupt == OS_INTERRUPT_PI_VI && keep_picture_on && handler != NULL && handler != keep_picture_vi_handler) {

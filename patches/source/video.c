@@ -693,3 +693,37 @@ void diag_halt(u32 yuv_color) {
 
 	for (;;) {}
 }
+
+// Diagnostics: eight vertical stripes, left to right one per group of VI registers, red if
+// the IPL's first write to the VI changed that group, green if not (see diag_stage 35 in
+// main.c). Same plain 480p and stop as diag_halt().
+void diag_stripes(u32 changed_mask) {
+	preboot_irq_disable();
+	*(vu16*)0xCC005036 &= 0x7fff;
+
+	const u32 red = 0x515A51F0, green = 0x91369122, black = VI_YUV_BLACK;
+	for (u32 w = 0; w < sizeof(diag_line) / sizeof(diag_line[0]); w++) {
+		u32 stripe = w / 40; // 40 words = 80 pixels, eight stripes across 640
+		u32 within = w % 40;
+		if (stripe >= 8 || within >= 36) diag_line[w] = black; // gap between stripes
+		else diag_line[w] = (changed_mask & (1u << stripe)) ? red : green;
+	}
+	preboot_flush_dcache(diag_line, sizeof(diag_line));
+
+	ogc__VIInit(VI_TVMODE_NTSC_PROG);
+	const struct _timing *tm = __gettiming(VI_TVMODE_NTSC_PROG);
+	u32 addr = ((u32)diag_line & 0x3fffffff) >> 5;
+	_viReg[VIREG_TFBL_HI] = (u16)((1 << 12) | ((addr >> 16) & 0xff));
+	_viReg[VIREG_TFBL_LO] = (u16)(addr & 0xffff);
+	_viReg[VIREG_BFBL_HI] = (u16)((1 << 12) | ((addr >> 16) & 0xff));
+	_viReg[VIREG_BFBL_LO] = (u16)(addr & 0xffff);
+	_viReg[VIREG_PICCONF] = (u16)(40 << 8);
+	_viReg[37] = 0;
+	_viReg[VIREG_PSB_ODD] = tm->psbOdd;
+	_viReg[VIREG_PRB_ODD] = tm->prbOdd;
+	_viReg[VIREG_PSB_EVEN] = tm->psbEven;
+	_viReg[VIREG_PRB_EVEN] = tm->prbEven;
+	_viReg[VIREG_VTR] = (u16)((tm->acv << 4) | tm->equ);
+
+	for (;;) {}
+}
