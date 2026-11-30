@@ -430,6 +430,7 @@ int main(int argc, char **argv) {
     //   37    also lets the IPL reset the VI even when it's already in the right mode
     //   38    freeze straight after putting them back
     //   39    report on the guard around the IPL's VI reset, during the preboot hold
+    //   40    show the IPL's code around that call as hex, during the preboot hold
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {

@@ -811,3 +811,57 @@ void diag_stripes_over_picture(u32 changed_mask, u32 count) {
 
 	for (;;) {}
 }
+
+// Diagnostics: print up to 68 words as hex, four to a row, into the framebuffer the VI is
+// showing (the preboot hold's, already black and on screen), then stop for good. A 3x5
+// font drawn at 4x: each digit 12x20 pixels.
+static const u16 diag_font[16] = { // 3x5, rows top to bottom, 3 bits each (MSB left)
+	0x7b6f, 0x2c97, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249,
+	0x7bef, 0x7bcf, 0x7bed, 0x6bae, 0x7927, 0x6b6e, 0x79e7, 0x79e4,
+};
+
+void diag_hex_screen(const u32 *words, u32 count) {
+	preboot_irq_disable();
+	*(vu16*)0xCC005036 &= 0x7fff;
+
+	u16 tfbl_hi = _viReg[VIREG_TFBL_HI], tfbl_lo = _viReg[VIREG_TFBL_LO];
+	u32 fb = ((u32)(tfbl_hi & 0xff) << 16) | tfbl_lo;
+	if ((tfbl_hi >> 12) & 1) fb <<= 5;
+	u32 stride = (_viReg[VIREG_PICCONF] & 0xff) * 32; // bytes per line
+	u32 width = ((_viReg[VIREG_PICCONF] >> 8) & 0x7f) * 16; // pixels per line
+	if (stride == 0 || width < 576 || fb < 0x4000 || fb >= 0x01800000) {
+		for (;;) {}
+	}
+	u32 lines = 440;
+	u32 *base = (u32*)(fb | 0x80000000);
+	const u32 white = 0xEB80EB80, black = VI_YUV_BLACK;
+
+	for (u32 y = 0; y < lines; y++) {
+		u32 *row = (u32*)((u32)base + y * stride);
+		for (u32 x = 0; x < width / 2; x++) row[x] = black;
+	}
+
+	if (count > 68) count = 68;
+	for (u32 i = 0; i < count; i++) {
+		u32 col = i % 4, line = i / 4;
+		u32 x0 = 8 + col * 144;  // pixels
+		u32 y0 = 8 + line * 25;
+		for (u32 d = 0; d < 8; d++) {
+			u32 nib = (words[i] >> (28 - d * 4)) & 0xf;
+			u16 glyph = diag_font[nib];
+			for (u32 gy = 0; gy < 5; gy++) {
+				for (u32 gx = 0; gx < 3; gx++) {
+					if (!((glyph >> ((4 - gy) * 3 + (2 - gx))) & 1)) continue;
+					for (u32 py = 0; py < 4; py++) {
+						u32 *row = (u32*)((u32)base + (y0 + gy * 4 + py) * stride);
+						u32 px = x0 + d * 16 + gx * 4; // even, 4 wide: two words
+						row[px / 2] = white;
+						row[px / 2 + 1] = white;
+					}
+				}
+			}
+		}
+	}
+	preboot_flush_dcache(base, lines * stride);
+	for (;;) {}
+}

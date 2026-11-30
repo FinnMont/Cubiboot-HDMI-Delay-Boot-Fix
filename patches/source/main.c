@@ -316,6 +316,12 @@ static void keepon_low_viinit_guard(u32 mode) {
     ipl_low_viinit(mode);
 }
 
+// diag_stage 40: the code around the call to get_tvmode and at the start of the function
+// called after it, shown as hex during the preboot hold. Row 1: the call's address, the
+// next call's target, the report bits, 0. Rows 2-5: 16 words from 4 before the call to
+// get_tvmode. Rows 6-17: the first 48 words of the target.
+__attribute_data__ static u32 diag_code[68];
+
 static void keepon_install_viinit_guard(void) {
     u32 *call = NULL;
     for (u32 *p = (u32*)0x81300000; p < (u32*)0x81302000; p++) {
@@ -323,6 +329,8 @@ static void keepon_install_viinit_guard(void) {
     }
     if (call == NULL) return;
     keepon_guard_report |= 1u << 0;
+    diag_code[0] = (u32)call;
+    for (u32 i = 0; i < 16; i++) diag_code[4 + i] = call[(s32)i - 4];
 
     u32 *next = NULL;
     for (u32 *p = call + 1; p < call + 12; p++) {
@@ -333,7 +341,9 @@ static void keepon_install_viinit_guard(void) {
     keepon_guard_report |= 1u << 1;
 
     u32 *target = keepon_bl_target(next);
+    diag_code[1] = (u32)target;
     if ((u32)target < 0x81300000 || (u32)target >= 0x81400000) return;
+    for (u32 i = 0; i < 48; i++) diag_code[20 + i] = target[i];
     if (!keepon_looks_like_viinit(target, &keepon_guard_report)) return;
     keepon_guard_report |= 1u << 2;
 
@@ -741,6 +751,10 @@ __attribute_used__ void pre_menu_init(int unk) {
         if (i == 30 && diag_stage == 26) diag_freeze();
         if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);
         if (i == 30 && diag_stage == 39) diag_stripes_over_picture(keepon_guard_report, 10);
+        if (i == 30 && diag_stage == 40) {
+            diag_code[2] = keepon_guard_report;
+            diag_hex_screen(diag_code, 68);
+        }
         if (tick_interval && i % tick_interval == 1) {
             Jac_PlaySe(sound_effect);
         }
