@@ -214,6 +214,7 @@ __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 inter
         // makes the TV lose the signal: put them back before the VI uses them
         // (diag_stage 37 leaves this out, to compare)
         if (diag_stage != 37) keepon_undo_vertical();
+        if (diag_stage == 38) diag_freeze(); // freeze straight after putting them back
         if (old == keep_picture_vi_handler) old = ipl_vi_handler;
         ipl_vi_handler = handler;
         table[interrupt] = keep_picture_vi_handler;

@@ -427,6 +427,7 @@ int main(int argc, char **argv) {
     //   31-35 freeze it / report on what it does between get_tvmode and pre_thread_init
     //   36    report what VIInit changes, shown during the preboot hold
     //   37    leave out putting VIInit's vertical settings straight back, to compare
+    //   38    freeze straight after putting them back
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {
