@@ -23,3 +23,4 @@ void keepon_release(void);
 void diag_halt(u32 yuv_color);
 void diag_stripes(u32 changed_mask);
 void diag_stripes_n(u32 changed_mask, u32 count);
+void diag_save_good_video(void);

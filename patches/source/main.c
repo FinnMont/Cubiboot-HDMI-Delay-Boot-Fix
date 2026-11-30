@@ -595,6 +595,7 @@ __attribute_used__ void pre_menu_init(int unk) {
 }
 
 __attribute_used__ void pre_main() {
+    diag_save_good_video(); // the loader's video, for the diagnostic screens (cheap)
     if (diag_stage == 22) diag_freeze();
     if (diag_stage == 2) diag_halt(DIAG_YELLOW);
     OSReport("RUNNING BEFORE MAIN\n");
