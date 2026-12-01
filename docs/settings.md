@@ -160,12 +160,14 @@ ticks are heard.
 
 ## `stock_boot`
 
-`off` by default. `on` starts the console's own startup screen and boot animation exactly as
-they are in the console, with none of Cubiboot's changes: the stock intro, stock menu and
-stock video mode. The other settings are ignored while it's on. It's there for comparing a
-stock boot with Cubiboot's, for example on a KunaiGC, which can't start the stock startup
-screen by itself. (Only the few changes that let the startup code run after a loader at all
-are made: it normally starts straight from the console's boot ROM.)
+`off` by default. On a KunaiGC, `on` restarts the console straight into its own startup
+screen and boot animation, exactly as they are in the console, with none of Cubiboot's
+changes -- for comparing a stock boot with Cubiboot's, which the KunaiGC can't do by itself
+(with no `ipl.dol` it just shows a black screen). KunaiGC's own loader switches the chip
+off before it starts Cubiboot, so Cubiboot resets the console and its boot ROM starts the
+stock startup code. If the chip switches itself back on at the reset instead, the console
+comes back to Cubiboot, which then boots normally rather than resetting again. Set it back
+to `off` afterwards: while it's `on`, every boot goes to the stock startup screen.
 
 ## `text_scroll`
 

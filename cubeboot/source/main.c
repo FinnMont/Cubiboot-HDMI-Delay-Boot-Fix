@@ -77,32 +77,31 @@ static GXRModeObj *progressive_mode_for(u32 tvmode) {
     }
 }
 
-// stock_boot (config.ini): start the console's own startup code (the IPL) the way it is in
-// the console's ROM, with none of Cubiboot's changes -- the stock intro, menu and video --
-// e.g. to compare a stock boot with Cubiboot's on a chip like KunaiGC, whose own loader
-// can't start the stock IPL. Only the patches that let the IPL start from a loader at all
-// are applied (it normally starts straight from the boot ROM): no arguments, no first-time
-// setup / clock error screens over what the boot ROM would have set up, no wait for a drive
-// start-up the boot ROM would have begun, the font encoding check, the video mode a PAL IPL
-// asks for (get_tvmode returns the IPL's own, unchanged), and keeping the IPL's memory below
-// the patches' (where get_tvmode lives). Cubiboot's code is loaded, but nothing else calls it.
-static const char *const stock_boot_patches[] = {
-    "_patch_ignore_args",
-    "_ignore_boot_error_setup",
-    "_ignore_boot_error_rtc",
-    "_stub_dvdwait",
-    "_force_valid_encoding",
-    "_fix_video_mode_init",
-    "_reduce_arena_size",
-};
+// stock_boot (config.ini), on a KunaiGC: restart the console into its own, untouched startup
+// code -- the real stock boot, straight from the console's boot ROM -- e.g. to compare it
+// with Cubiboot's. KunaiGC's loader switches the chip off before it starts Cubiboot (so the
+// console's own ROM can be read), so a reset now should make the boot ROM start the stock
+// startup code instead of the chip's. If the chip switches itself back on at the reset
+// instead, the console comes back here: the word left at the top of memory (which nothing
+// before Cubiboot uses, and which a reset doesn't clear) says so, and this boot goes on as
+// normal rather than resetting again.
+#define STOCK_BOOT_MARK_ADDR 0xC17FFFE0 // uncached
+#define STOCK_BOOT_MARK      0x53544F43 // 'STOC'
 
-static bool stock_boot_section(const char *sh_name, const char *region_suffix) {
-    char name[160];
-    for (u32 i = 0; i < sizeof(stock_boot_patches) / sizeof(stock_boot_patches[0]); i++) {
-        snprintf(name, sizeof(name), ".patch.%s_%s", stock_boot_patches[i], region_suffix);
-        if (strcmp(sh_name, name) == 0) return true;
+static void stock_boot_restart(void) {
+    vu32 *mark = (vu32*)STOCK_BOOT_MARK_ADDR;
+    if (*mark == STOCK_BOOT_MARK) {
+        *mark = 0;
+        iprintf("stock_boot: came back to the KunaiGC after the reset, booting normally\n");
+        return;
     }
-    return false;
+    if (!loader_keeps_running_video) {
+        iprintf("stock_boot: only works on a KunaiGC, booting normally\n");
+        return;
+    }
+    *mark = STOCK_BOOT_MARK;
+    iprintf("stock_boot: resetting into the console's own startup code\n");
+    SYS_ResetSystem(SYS_HOTRESET, 0, FALSE);
 }
 
 // this will be used during system init
@@ -232,6 +231,7 @@ int main(int argc, char **argv) {
     // setup settings
     iprintf("Loading settings\n");
     load_settings();
+    if (settings.stock_boot) stock_boot_restart();
 
     // config.ini is read off whichever device actually carries it. Now that we know
     // what the user asked for, settle which volume the rest of the boot -- IPL dump
@@ -239,12 +239,8 @@ int main(int argc, char **argv) {
     emu_apply_device_order(settings.device_order);
 
     // fix sram
-    if (settings.stock_boot) {
-        iprintf("stock_boot: starting the IPL unmodified\n");
-    } else {
-        set_sram_swiss(true);
-        create_swiss_config();
-    }
+    set_sram_swiss(true);
+    create_swiss_config();
 
 //// fun stuff
 
@@ -275,10 +271,6 @@ int main(int argc, char **argv) {
         shdr = (Elf32_Shdr *)(addr + ehdr->e_shoff + (i * sizeof(Elf32_Shdr)));
 
         const char *sh_name = stringdata + shdr->sh_name;
-        if (settings.stock_boot && strncmp(patch_prefix, sh_name, patch_prefix_len) == 0 &&
-            !stock_boot_section(sh_name, patch_region_suffix)) {
-            continue; // stock_boot: none of Cubiboot's changes to the IPL
-        }
         if ((!(shdr->sh_flags & SHF_ALLOC) && strncmp(patch_prefix, sh_name, patch_prefix_len) != 0) || shdr->sh_addr == 0 || shdr->sh_size == 0) {
             iprintf("Skipping ALLOC %s!!\n", stringdata + shdr->sh_name);
             continue;
