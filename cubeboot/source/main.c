@@ -59,14 +59,14 @@ extern const void _end;
 void *xfb;
 GXRModeObj *rmode;
 
-// KunaiGC: the chip's own loader leaves the console in 480p with a picture on, and the TV
-// has locked onto it by the time cubiboot starts. A TV / HDMI adapter loses the signal not
-// only when the mode changes but also when the console blanks (no active lines at all, so
-// GCVideo sends no picture), so the loader keeps that exact mode with a black picture on,
-// and hands it to the IPL as it is. (Handing the IPL 480p this way works -- tested on a
-// PAL 1.0 console with a KunaiGC.)
+// KunaiGC: the chip's own loader has already switched the console to 480p, with a picture
+// on, by the time Cubiboot starts, and the TV has locked onto it. Every change of video
+// mode from here on would make the TV (and an HDMI adapter in front of it) lock on again,
+// so the loader keeps that exact mode, with a black picture, and hands it to the IPL as it
+// is; the IPL patches then keep it too (keep_picture_on and ipl_480_lines in the patches'
+// main.c). The TV locks on once, at power-on, and keeps the signal into the animation.
+// (A PicoBoot-style chip starts the loader with the video off: then nothing changes.)
 bool loader_keeps_running_video = false;
-GXRModeObj *loader_handoff_mode;   // the interlaced mode the IPL is handed (ipl.c may change it)
 
 static GXRModeObj *progressive_mode_for(u32 tvmode) {
     switch (tvmode) {
@@ -75,143 +75,6 @@ static GXRModeObj *progressive_mode_for(u32 tvmode) {
         case VI_MPAL:     return &TVMpal480Prog;
         default:          return NULL; // PAL 576p: not something a chip's loader leaves
     }
-}
-
-// Same steps as the loader's own setup below, in the handoff mode.
-static void loader_switch_to_handoff_mode(void) {
-    rmode = loader_handoff_mode;
-    VIDEO_Configure(rmode);
-    VIDEO_SetNextFramebuffer(xfb);
-    VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-    VIDEO_SetBlack(TRUE);
-    VIDEO_Flush();
-    VIDEO_WaitVSync();
-    VIDEO_WaitVSync();
-    // make sure the switch has reached the hardware before the IPL takes over
-    for (int i = 0; i < 10 && VIDEO_GetScanMode() != (rmode->viTVMode & 0x03); i++)
-        VIDEO_WaitVSync();
-    if ((rmode->viTVMode & 0x03) == VI_INTERLACE) {
-        while (VIDEO_GetNextField())
-            VIDEO_WaitVSync();
-    }
-}
-
-// diag_stage 52-56: start the console's audio as soon as the settings are read, so a TV
-// that keeps its speakers muted on a cold start (until it hears real sound, then takes a
-// few seconds to unmute) has unmuted before the intro. 52 plays silence, 53 extremely faint
-// noise (one step either side of zero), 54 / 55 / 56 a short soft blip (20 ms of 1 kHz)
-// every quarter of a second at -20 / -40 / -60 dB. Stopped again just before the IPL
-// starts (the IPL then starts its own sound system).
-static u16 early_audio_buf[16000] ATTRIBUTE_ALIGN(32); // 250 ms of 32 kHz stereo, 16-bit
-static bool early_audio_on = false;
-
-static void early_audio_requeue(void) {
-    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(early_audio_buf), sizeof(early_audio_buf));
-}
-
-// amplitude 0: noise (or silence if !noise); otherwise blips at that peak level
-static void early_audio_start(bool noise, s32 amplitude) {
-    const u32 frames = sizeof(early_audio_buf) / 4;
-    const u32 blip = 640, ramp = 64; // 20 ms, faded in and out over 2 ms
-    const float c = 0.98078528f;      // cos(2 pi * 1000 / 32000)
-    float y1 = 0.0f, y0 = 0.19509032f; // sin(0), sin(w)
-    u32 seed = 0x2545f491;
-    for (u32 i = 0; i < frames; i++) {
-        s32 v = 0;
-        if (amplitude) {
-            if (i < blip) {
-                float env = 1.0f;
-                if (i < ramp) env = (float)i / ramp;
-                else if (i >= blip - ramp) env = (float)(blip - i) / ramp;
-                v = (s32)(y1 * amplitude * env);
-                float y2 = 2.0f * c * y0 - y1;
-                y1 = y0;
-                y0 = y2;
-            }
-        } else if (noise) {
-            seed = seed * 1664525 + 1013904223;
-            v = (seed >> 31) ? 1 : -1;
-        }
-        early_audio_buf[i * 2] = (u16)(s16)v;
-        early_audio_buf[i * 2 + 1] = (u16)(s16)v;
-    }
-    DCFlushRange(early_audio_buf, sizeof(early_audio_buf));
-    AUDIO_Init(NULL);
-    AUDIO_SetDSPSampleRate(AI_SAMPLERATE_32KHZ); // what the IPL's sound system uses
-    AUDIO_RegisterDMACallback(early_audio_requeue);
-    early_audio_requeue();
-    AUDIO_StartDMA();
-    early_audio_on = true;
-}
-
-// diag_stage 57 / 58: the same -20 dB blips, but kept playing into the IPL instead of being
-// stopped at the handover: the buffer goes in the top of MRAM, above the loader's
-// framebuffer (the IPL keeps below 0x81600000), and the audio DMA, which libOGC's shutdown
-// stops, is started again just before the IPL runs. The DMA repeats the last buffer it was
-// given by itself, so the blips carry on until the IPL stops them or its sound system takes
-// the DMA over.
-static u16 *early_audio_carry_buf = NULL;
-
-static void early_audio_start_carried(void) {
-    u32 start = ((u32)MEM_K1_TO_K0(xfb) + VIDEO_GetFrameBufferSize(rmode) + 31) & ~31;
-    if (start + sizeof(early_audio_buf) > 0x81700000) {
-        early_audio_start(false, 3277); // no room: an ordinary early start instead
-        return;
-    }
-    early_audio_start(false, 3277);
-    AUDIO_StopDMA();
-    AUDIO_RegisterDMACallback(NULL);
-    memcpy((void*)start, early_audio_buf, sizeof(early_audio_buf));
-    DCFlushRange((void*)start, sizeof(early_audio_buf));
-    early_audio_carry_buf = (u16*)start;
-    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(start), sizeof(early_audio_buf));
-    AUDIO_StartDMA();
-    early_audio_on = false; // not stopped at the handover
-}
-
-static u32 early_audio_carry_len = sizeof(early_audio_buf);
-
-static void early_audio_rearm_carried(void) {
-    if (early_audio_carry_buf == NULL) return;
-    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(early_audio_carry_buf), early_audio_carry_len);
-    AUDIO_StartDMA();
-}
-
-// diag_stage 59: as 57, but one long buffer (up to 0.8 s, all the room there is under
-// 0x81700000) with a blip every 200 ms. The IPL's sound system queues its own buffer when it
-// starts, but the one playing runs to its end first -- so the blips carry on through the
-// IPL's start-up, close to the menu setup, where the patches take over with the IPL's own
-// sounds (see diag_stage 59 in the patches' main.c).
-static void early_audio_start_continuous(void) {
-    u32 start = ((u32)MEM_K1_TO_K0(xfb) + VIDEO_GetFrameBufferSize(rmode) + 31) & ~31;
-    u32 room = 0x81700000 > start ? (0x81700000 - start) & ~31 : 0;
-    const u32 period = 6400 * 4; // 200 ms of 32 kHz stereo, 16-bit
-    u32 len = room < 4 * period ? room - room % period : 4 * period;
-    if (len < period) {
-        early_audio_start_carried(); // no room: the 250 ms buffer instead
-        return;
-    }
-    early_audio_start(false, 3277); // the blip, in early_audio_buf's first 20 ms
-    AUDIO_StopDMA();
-    AUDIO_RegisterDMACallback(NULL);
-    u16 *buf = (u16*)start;
-    memset(buf, 0, len);
-    for (u32 off = 0; off < len; off += period) {
-        memcpy((u8*)buf + off, early_audio_buf, 640 * 4);
-    }
-    DCFlushRange(buf, len);
-    early_audio_carry_buf = buf;
-    early_audio_carry_len = len;
-    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(buf), len);
-    AUDIO_StartDMA();
-    early_audio_on = false; // not stopped at the handover
-}
-
-static void early_audio_stop(void) {
-    if (!early_audio_on) return;
-    AUDIO_StopDMA();
-    AUDIO_RegisterDMACallback(NULL);
-    early_audio_on = false;
 }
 
 // this will be used during system init
@@ -251,8 +114,7 @@ int main(int argc, char **argv) {
     Elf32_Sym* syment = (Elf32_Sym*) (addr + symshdr->sh_offset);
 
 #ifdef VIDEO_ENABLE
-    // Is the video already running? A PicoBoot-style chip starts the loader with it off; a
-    // KunaiGC's own loader has already switched it on, in 480p.
+    // Is the video already running? (see loader_keeps_running_video)
     bool video_was_running = (*(vu16*)0xCC002002) & 1;
 	VIDEO_Init();
     // rmode = VIDEO_GetPreferredMode(NULL);
@@ -272,7 +134,6 @@ int main(int argc, char **argv) {
             rmode = &TVEurgb60Hz480IntDf;
             break;
     }
-    loader_handoff_mode = rmode;
     if (video_was_running && VIDEO_GetScanMode() == VI_PROGRESSIVE) {
         GXRModeObj *running_mode = progressive_mode_for(tvmode);
         if (running_mode != NULL) {
@@ -287,9 +148,12 @@ int main(int argc, char **argv) {
 	VIDEO_Configure(rmode);
 	VIDEO_SetNextFramebuffer(xfb);
     VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-	// The loader shows nothing: a blanked screen, or, when it keeps a KunaiGC's 480p (see
-	// loader_keeps_running_video), a black picture, so the TV keeps the signal it already
-	// has. Error and crash screens switch the picture on themselves (see halt.c).
+	// The loader shows nothing. Normally the screen stays blanked: a picture here would
+	// only make a TV / HDMI adapter lock on and then lose the signal again when the IPL
+	// resets the video a moment later. When it keeps a KunaiGC's 480p (see
+	// loader_keeps_running_video) it shows a black picture instead, so the TV keeps the
+	// signal it already has. Error and crash screens switch the picture on themselves
+	// (see halt.c).
 	VIDEO_SetBlack(!loader_keeps_running_video);
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
@@ -340,16 +204,6 @@ int main(int argc, char **argv) {
     // setup settings
     iprintf("Loading settings\n");
     load_settings();
-    switch (settings.diag_stage) {
-        case 52: early_audio_start(false, 0); break;
-        case 53: early_audio_start(true, 0); break;
-        case 54: early_audio_start(false, 3277); break; // -20 dB
-        case 55: early_audio_start(false, 328); break;  // -40 dB
-        case 56: early_audio_start(false, 33); break;   // -60 dB
-        case 57:
-        case 58: early_audio_start_carried(); break;
-        case 59: early_audio_start_continuous(); break;
-    }
 
     // config.ini is read off whichever device actually carries it. Now that we know
     // what the user asked for, settle which volume the rest of the boot -- IPL dump
@@ -504,14 +358,8 @@ int main(int argc, char **argv) {
     set_patch_value(symshdr, syment, symstringdata, "postboot_delay_ms", settings.postboot_delay_ms);
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_ticks", settings.preboot_sound_ticks);
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_effect", settings.preboot_sound_effect);
-    set_patch_value(symshdr, syment, symstringdata, "diag_stage", settings.diag_stage);
-    // KunaiGC: keep the picture on through the IPL's own video setup too (see
-    // keep_picture_on in the patches' main.c). Giving the IPL the KunaiGC's 480 lines
-    // (ipl_480_lines) hangs it, so that is only there for diag_stage 11. diag_stage 7
-    // leaves both out.
-    u32 diag = settings.diag_stage;
-    set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && diag != 7 && diag != 11);
-    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || (diag >= 50 && diag <= 59)));
+    set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video);
+    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video);
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -542,48 +390,6 @@ int main(int argc, char **argv) {
     // unmount_current_device();
 
 #ifdef VIDEO_ENABLE
-    // Diagnostics (diag_stage in config.ini, 0 = off): find out how far the IPL gets when
-    // it is handed the 480p the loader is keeping.
-    //   1     stop here, before the IPL starts, with the screen red (checks that the
-    //         colour screens show up at all)
-    //   2-6   the IPL stops at a later point with that point's colour (see diag_stage in
-    //         the patches' main.c)
-    //   7     neither keep the picture on inside the IPL nor give it 480 lines
-    //   11    give the IPL 480 lines (hangs it), and don't keep the picture on
-    //   22-30 freeze the IPL at a given point without touching video or sound (see the
-    //         patches' main.c)
-    //   31-35 freeze it / report on what it does between get_tvmode and pre_thread_init
-    //   36    report what VIInit changes, shown during the preboot hold
-    //   37    leave out putting VIInit's vertical settings straight back, to compare
-    //   37    also lets the IPL reset the VI even when it's already in the right mode
-    //   38    freeze straight after putting them back
-    //   39    report on the guard around the IPL's VI reset, during the preboot hold
-    //   40    show the IPL's code around that call as hex, during the preboot hold
-    //   41    log what the IPL changes in the VI as it starts up, as hex during the hold
-    //   45-47 split the preboot hold's takeover of the picture (see the patches' main.c)
-    //   48    report, as hex, what the picture-keeping did and the VI at a few points
-    //   49    leave the picture alone in the preboot hold (the IPL switches it on itself)
-    //   50    as 49, with the IPL drawing the KunaiGC's full 480 lines (ipl_480_lines)
-    //   51    the normal preboot hold, with the IPL drawing 480 lines
-    //   52    as 50, with the loader starting the console's audio early (silence)
-    //   53    as 50, with the loader starting the console's audio early (faint noise)
-    //   54-56 as 50, with the loader playing a soft blip every 250 ms at -20 / -40 / -60 dB
-    //   57    as 54, with the blips carrying on into the IPL (not stopped at the handover)
-    //   58    as 57 with the normal hold, reporting the audio hardware through the IPL's start
-    //   59    sound all the way from the loader to the intro: blips every 200 ms carried into
-    //         the IPL, then the IPL's own tick before its menu setup, then the hold's ticks
-    //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
-    //         did, to compare
-    if (settings.diag_stage == 1) {
-        VIDEO_SetNextFramebuffer(xfb);
-        VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_RED);
-        VIDEO_SetBlack(FALSE);
-        VIDEO_Flush();
-        for (;;) VIDEO_WaitVSync();
-    }
-    if (loader_keeps_running_video && settings.diag_stage == 8) {
-        loader_switch_to_handoff_mode();
-    }
     VIDEO_WaitVSync();
 #endif
 
@@ -591,7 +397,6 @@ int main(int argc, char **argv) {
 
     /*** Shutdown libOGC ***/
     GX_AbortFrame();
-    early_audio_stop();
     ASND_End();
     u32 bi2Addr = *(volatile u32*)0x800000F4;
     u32 osctxphys = *(volatile u32*)0x800000C0;
@@ -600,7 +405,6 @@ int main(int argc, char **argv) {
     *(volatile u32*)0x800000F4 = bi2Addr;
     *(volatile u32*)0x800000C0 = osctxphys;
     *(volatile u32*)0x800000D4 = osctxvirt;
-    early_audio_rearm_carried(); // diag_stage 57 / 58
 
     /*** Shutdown all threads and exit to this method ***/
     iprintf("IPL BOOTING\n");

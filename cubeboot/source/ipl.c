@@ -24,7 +24,6 @@
 extern GXRModeObj *rmode;
 extern void *xfb;
 extern bool loader_keeps_running_video;
-extern GXRModeObj *loader_handoff_mode;
 
 #define IPL_ROM_FONT_SJIS	0x1AFF00
 #define DECRYPT_START		0x100
@@ -92,14 +91,16 @@ void post_ipl_loaded() {
     iprintf("IPL %s loaded...\n", current_bios->name);
 
     if (current_bios->type == IPL_PAL && VIDEO_GetCurrentTvMode() == VI_NTSC) {
-        GXRModeObj *pal_mode = current_bios->version == IPL_PAL_11 ? &TVPal528IntDf : &TVMpal480IntDf;
-        loader_handoff_mode = pal_mode;
         // When the loader is keeping a KunaiGC's 480p it stays there and hands the IPL 480p
         // (see loader_keeps_running_video in main.c).
         if (loader_keeps_running_video) return;
 
         iprintf("Switching to VI to PAL\n");
-        rmode = pal_mode;
+        if (current_bios->version == IPL_PAL_11) {
+            rmode = &TVPal528IntDf;
+        } else {
+            rmode = &TVMpal480IntDf;
+        }
         VIDEO_Configure(rmode);
         VIDEO_SetNextFramebuffer(xfb);
         VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);

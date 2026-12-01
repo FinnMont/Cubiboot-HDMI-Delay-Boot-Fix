@@ -118,17 +118,21 @@ re-sync when the animation begins. Locking on takes a TV a second or so, which c
 the wait, so `2000` is a good starting point. If the console isn't in the animation's video
 mode yet when the wait starts, the wait still happens but without the picture.
 
-The loader keeps the screen blanked while it works. Error and crash screens still switch the
-picture on.
+The loader keeps the screen blanked while it works. On PicoBoot nothing is shown before the
+black hold, so the TV locks on once, when the hold starts, and carries straight on into the
+animation -- the way a stock boot looks. (On PicoLoader the console's own startup picture
+still comes first.) Error and crash screens still switch the picture on.
 
-On a KunaiGC, the chip's own loader has already switched the console to 480p, with a
-picture on, by the time cubiboot starts, and the TV has locked onto it. The loader stays in
-that exact mode with a black picture (a blanked screen sends no picture at all, which a TV
-treats as losing the signal) and hands the IPL 480p as it is. Inside the IPL, which blanks
-the screen while it sets its video up, Cubiboot switches the black picture back on in the
-same instant, and with `force_progressive` on a PAL IPL the boot animation then uses the
-full 480 lines (instead of 448), the same size as the KunaiGC's picture. So the TV should
-lock on once, at power-on, and keep the signal into the animation.
+On a KunaiGC it's different: the chip's own loader has already switched the console to 480p,
+with a picture on, by the time Cubiboot starts, and the TV locks onto that. So Cubiboot keeps
+that exact signal all the way into the animation instead: the loader stays in the same mode
+with a black picture, the console's startup code is stopped from resetting the video, and
+with `force_progressive` on a PAL IPL the animation uses the full 480 lines (instead of 448),
+the same size as the KunaiGC's picture, so an HDMI adapter like GCVideo doesn't re-time its
+output when it starts. The TV locks on once, at power-on, and the black hold leaves the
+screen as it is (no black picture is switched on, since that would be one more change). The
+TV has usually locked on before the hold starts, so on a KunaiGC the hold is only needed for
+the sound -- see below.
 
 ## `preboot_sound_ticks` and `preboot_sound_effect`
 
@@ -140,6 +144,16 @@ the animation's sound starts. `0` (default) is off, at most `20`. The first one 
 hold starts, while the TV is still locking on, so it's usually swallowed; the rest are what
 wake the TV, and the TV then needs a couple of seconds to unmute. `preboot_delay_ms = 4000`
 with `3` ticks plays them about 1.3 s apart, the last well clear of the animation.
+
+On a KunaiGC, where the TV has been locked onto the picture since power-on (see above), the
+first tick is what counts. Measured on a Sony TV behind a GCVideo HDMI adapter (and an
+mClassic): on a cold start the TV ignores sound for roughly the first 2 seconds after it
+locks onto the picture, then unmutes about 2.5 seconds after it hears sound, so the
+animation's sound is only complete if the animation starts about 4.5 seconds after the TV
+locked on. Playing sound any earlier doesn't help. The hold starts about 2 seconds after the
+TV locks on, so `preboot_delay_ms = 2500` with `2` ticks was just enough; `2750` leaves some
+margin for cold starts that run a little faster. On a warm start (the TV already unmuted) the
+ticks are heard.
 
 `preboot_sound_effect` picks the sound: `tick` (default, the cursor tick), `menu_enter`,
 `menu_exit`, `submenu_enter` or `submenu_exit`.
