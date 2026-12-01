@@ -169,10 +169,42 @@ static void early_audio_start_carried(void) {
     early_audio_on = false; // not stopped at the handover
 }
 
+static u32 early_audio_carry_len = sizeof(early_audio_buf);
+
 static void early_audio_rearm_carried(void) {
     if (early_audio_carry_buf == NULL) return;
-    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(early_audio_carry_buf), sizeof(early_audio_buf));
+    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(early_audio_carry_buf), early_audio_carry_len);
     AUDIO_StartDMA();
+}
+
+// diag_stage 59: as 57, but one long buffer (up to 0.8 s, all the room there is under
+// 0x81700000) with a blip every 200 ms. The IPL's sound system queues its own buffer when it
+// starts, but the one playing runs to its end first -- so the blips carry on through the
+// IPL's start-up, close to the menu setup, where the patches take over with the IPL's own
+// sounds (see diag_stage 59 in the patches' main.c).
+static void early_audio_start_continuous(void) {
+    u32 start = ((u32)MEM_K1_TO_K0(xfb) + VIDEO_GetFrameBufferSize(rmode) + 31) & ~31;
+    u32 room = 0x81700000 > start ? (0x81700000 - start) & ~31 : 0;
+    const u32 period = 6400 * 4; // 200 ms of 32 kHz stereo, 16-bit
+    u32 len = room < 4 * period ? room - room % period : 4 * period;
+    if (len < period) {
+        early_audio_start_carried(); // no room: the 250 ms buffer instead
+        return;
+    }
+    early_audio_start(false, 3277); // the blip, in early_audio_buf's first 20 ms
+    AUDIO_StopDMA();
+    AUDIO_RegisterDMACallback(NULL);
+    u16 *buf = (u16*)start;
+    memset(buf, 0, len);
+    for (u32 off = 0; off < len; off += period) {
+        memcpy((u8*)buf + off, early_audio_buf, 640 * 4);
+    }
+    DCFlushRange(buf, len);
+    early_audio_carry_buf = buf;
+    early_audio_carry_len = len;
+    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(buf), len);
+    AUDIO_StartDMA();
+    early_audio_on = false; // not stopped at the handover
 }
 
 static void early_audio_stop(void) {
@@ -316,6 +348,7 @@ int main(int argc, char **argv) {
         case 56: early_audio_start(false, 33); break;   // -60 dB
         case 57:
         case 58: early_audio_start_carried(); break;
+        case 59: early_audio_start_continuous(); break;
     }
 
     // config.ini is read off whichever device actually carries it. Now that we know
@@ -478,7 +511,7 @@ int main(int argc, char **argv) {
     // leaves both out.
     u32 diag = settings.diag_stage;
     set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && diag != 7 && diag != 11);
-    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || (diag >= 50 && diag <= 58)));
+    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || (diag >= 50 && diag <= 59)));
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -537,6 +570,8 @@ int main(int argc, char **argv) {
     //   54-56 as 50, with the loader playing a soft blip every 250 ms at -20 / -40 / -60 dB
     //   57    as 54, with the blips carrying on into the IPL (not stopped at the handover)
     //   58    as 57 with the normal hold, reporting the audio hardware through the IPL's start
+    //   59    sound all the way from the loader to the intro: blips every 200 ms carried into
+    //         the IPL, then the IPL's own tick before its menu setup, then the hold's ticks
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {

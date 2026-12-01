@@ -79,8 +79,10 @@ __attribute_data__ u32 diag_stage = 0;
 // the loader starting the console's audio early (silence / faint noise). 54-56: as 50, with
 // the loader playing soft blips early (see the loader's main.c). 57: the blips carry on into
 // the IPL. 58: as 57 with the normal hold, and a report on the audio hardware (below).
+// 59: sound from the loader all the way to the intro (see the loader's main.c and
+// pre_menu_init).
 static bool diag_hold_left_alone(void) {
-    return diag_stage == 49 || diag_stage == 50 || (diag_stage >= 52 && diag_stage <= 57);
+    return diag_stage == 49 || diag_stage == 50 || (diag_stage >= 52 && diag_stage <= 57) || diag_stage == 59;
 }
 
 // diag_stage 58: the console's audio hardware at points through the IPL's start-up, shown as
@@ -805,6 +807,9 @@ __attribute_used__ void pre_thread_init() {
 
 __attribute_used__ void pre_menu_init(int unk) {
     diag_audio_snap(6);
+    // diag_stage 59: the loader's blips run out about here; play the IPL's own sound so
+    // there's no gap while the menu is set up (the hold's ticks follow)
+    if (diag_stage == 59) Jac_PlaySe(preboot_sound_effect ? preboot_sound_effect : 0x0b);
     if (diag_stage == 25) diag_freeze();
     if (diag_stage == 5) diag_halt(DIAG_MAGENTA);
     menu_init(unk);
