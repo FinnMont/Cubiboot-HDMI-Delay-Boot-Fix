@@ -19,6 +19,7 @@
 #include "ipl.h"
 
 #include "flippy_sync.h"
+#include "settings.h"
 #include "boot/ssaram.h"
 
 extern GXRModeObj *rmode;
@@ -92,8 +93,9 @@ void post_ipl_loaded() {
 
     if (current_bios->type == IPL_PAL && VIDEO_GetCurrentTvMode() == VI_NTSC) {
         // When the loader is keeping a KunaiGC's 480p it stays there and hands the IPL 480p
-        // (see loader_keeps_running_video in main.c).
-        if (loader_keeps_running_video) return;
+        // (see loader_keeps_running_video in main.c) -- unless the IPL is to start as it is
+        // (stock_boot), which needs the console in its own video mode like any other boot.
+        if (loader_keeps_running_video && !settings.stock_boot) return;
 
         iprintf("Switching to VI to PAL\n");
         if (current_bios->version == IPL_PAL_11) {
