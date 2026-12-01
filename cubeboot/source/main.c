@@ -77,6 +77,30 @@ static GXRModeObj *progressive_mode_for(u32 tvmode) {
     }
 }
 
+// stock_boot (config.ini): start the console's own startup code (the IPL) the way it is in
+// the console's ROM, with none of Cubiboot's changes -- the stock intro, menu and video --
+// e.g. to compare a stock boot with Cubiboot's on a chip like KunaiGC, whose own loader
+// can't start the stock IPL. Only the few patches that let the IPL start from a loader at
+// all are applied (it normally starts straight from the boot ROM): no arguments, no
+// first-time setup / clock error screens over what the boot ROM would have set up, no wait
+// for a drive start-up the boot ROM would have begun, and the font encoding check.
+static const char *const stock_boot_patches[] = {
+    "_patch_ignore_args",
+    "_ignore_boot_error_setup",
+    "_ignore_boot_error_rtc",
+    "_stub_dvdwait",
+    "_force_valid_encoding",
+};
+
+static bool stock_boot_section(const char *sh_name, const char *region_suffix) {
+    char name[160];
+    for (u32 i = 0; i < sizeof(stock_boot_patches) / sizeof(stock_boot_patches[0]); i++) {
+        snprintf(name, sizeof(name), ".patch.%s_%s", stock_boot_patches[i], region_suffix);
+        if (strcmp(sh_name, name) == 0) return true;
+    }
+    return false;
+}
+
 // this will be used during system init
 void *__attribute__((used)) __myArena1Hi = (void*)BS2_BASE_ADDR;
 
@@ -211,8 +235,12 @@ int main(int argc, char **argv) {
     emu_apply_device_order(settings.device_order);
 
     // fix sram
-    set_sram_swiss(true);
-    create_swiss_config();
+    if (settings.stock_boot) {
+        iprintf("stock_boot: starting the IPL unmodified\n");
+    } else {
+        set_sram_swiss(true);
+        create_swiss_config();
+    }
 
 //// fun stuff
 
@@ -243,6 +271,9 @@ int main(int argc, char **argv) {
         shdr = (Elf32_Shdr *)(addr + ehdr->e_shoff + (i * sizeof(Elf32_Shdr)));
 
         const char *sh_name = stringdata + shdr->sh_name;
+        if (settings.stock_boot && !stock_boot_section(sh_name, patch_region_suffix)) {
+            continue; // stock_boot: none of Cubiboot's code or changes
+        }
         if ((!(shdr->sh_flags & SHF_ALLOC) && strncmp(patch_prefix, sh_name, patch_prefix_len) != 0) || shdr->sh_addr == 0 || shdr->sh_size == 0) {
             iprintf("Skipping ALLOC %s!!\n", stringdata + shdr->sh_name);
             continue;

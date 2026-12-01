@@ -18,6 +18,7 @@ typedef struct settings {
     u32 disable_mcp_select;
     u32 remember_last_game;
     u32 progressive_enabled;
+    u32 stock_boot;           // start the console's own startup code unmodified (see main.c)
     u32 force_widescreen;
     u32 preboot_delay_ms;
     u32 postboot_delay_ms;

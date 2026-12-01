@@ -158,6 +158,15 @@ ticks are heard.
 `preboot_sound_effect` picks the sound: `tick` (default, the cursor tick), `menu_enter`,
 `menu_exit`, `submenu_enter` or `submenu_exit`.
 
+## `stock_boot`
+
+`off` by default. `on` starts the console's own startup screen and boot animation exactly as
+they are in the console, with none of Cubiboot's changes: the stock intro, stock menu and
+stock video mode. The other settings are ignored while it's on. It's there for comparing a
+stock boot with Cubiboot's, for example on a KunaiGC, which can't start the stock startup
+screen by itself. (Only the few changes that let the startup code run after a loader at all
+are made: it normally starts straight from the console's boot ROM.)
+
 ## `text_scroll`
 
 A game title longer than the info box holds still, then scrolls sideways so the whole name
