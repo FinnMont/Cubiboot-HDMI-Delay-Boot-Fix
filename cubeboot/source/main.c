@@ -96,23 +96,44 @@ static void loader_switch_to_handoff_mode(void) {
     }
 }
 
-// diag_stage 52 / 53: start the console's audio as soon as the settings are read, playing
-// silence (52) or extremely faint noise (53, one step either side of zero, far below
-// anything audible), so the TV gets an audio stream as early as possible -- on a stock boot
-// sound and picture start together. Stopped again just before the IPL starts (the IPL
-// then starts its own).
-static u16 early_audio_buf[1280] ATTRIBUTE_ALIGN(32); // 20 ms of 32 kHz stereo, 16-bit
+// diag_stage 52-56: start the console's audio as soon as the settings are read, so a TV
+// that keeps its speakers muted on a cold start (until it hears real sound, then takes a
+// few seconds to unmute) has unmuted before the intro. 52 plays silence, 53 extremely faint
+// noise (one step either side of zero), 54 / 55 / 56 a short soft blip (20 ms of 1 kHz)
+// every quarter of a second at -20 / -40 / -60 dB. Stopped again just before the IPL
+// starts (the IPL then starts its own sound system).
+static u16 early_audio_buf[16000] ATTRIBUTE_ALIGN(32); // 250 ms of 32 kHz stereo, 16-bit
 static bool early_audio_on = false;
 
 static void early_audio_requeue(void) {
     AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(early_audio_buf), sizeof(early_audio_buf));
 }
 
-static void early_audio_start(bool noise) {
+// amplitude 0: noise (or silence if !noise); otherwise blips at that peak level
+static void early_audio_start(bool noise, s32 amplitude) {
+    const u32 frames = sizeof(early_audio_buf) / 4;
+    const u32 blip = 640, ramp = 64; // 20 ms, faded in and out over 2 ms
+    const float c = 0.98078528f;      // cos(2 pi * 1000 / 32000)
+    float y1 = 0.0f, y0 = 0.19509032f; // sin(0), sin(w)
     u32 seed = 0x2545f491;
-    for (u32 i = 0; i < sizeof(early_audio_buf) / sizeof(early_audio_buf[0]); i++) {
-        seed = seed * 1664525 + 1013904223;
-        early_audio_buf[i] = noise ? ((seed >> 31) ? 0x0001 : 0xffff) : 0;
+    for (u32 i = 0; i < frames; i++) {
+        s32 v = 0;
+        if (amplitude) {
+            if (i < blip) {
+                float env = 1.0f;
+                if (i < ramp) env = (float)i / ramp;
+                else if (i >= blip - ramp) env = (float)(blip - i) / ramp;
+                v = (s32)(y1 * amplitude * env);
+                float y2 = 2.0f * c * y0 - y1;
+                y1 = y0;
+                y0 = y2;
+            }
+        } else if (noise) {
+            seed = seed * 1664525 + 1013904223;
+            v = (seed >> 31) ? 1 : -1;
+        }
+        early_audio_buf[i * 2] = (u16)(s16)v;
+        early_audio_buf[i * 2 + 1] = (u16)(s16)v;
     }
     DCFlushRange(early_audio_buf, sizeof(early_audio_buf));
     AUDIO_Init(NULL);
@@ -256,8 +277,12 @@ int main(int argc, char **argv) {
     // setup settings
     iprintf("Loading settings\n");
     load_settings();
-    if (settings.diag_stage == 52 || settings.diag_stage == 53) {
-        early_audio_start(settings.diag_stage == 53);
+    switch (settings.diag_stage) {
+        case 52: early_audio_start(false, 0); break;
+        case 53: early_audio_start(true, 0); break;
+        case 54: early_audio_start(false, 3277); break; // -20 dB
+        case 55: early_audio_start(false, 328); break;  // -40 dB
+        case 56: early_audio_start(false, 33); break;   // -60 dB
     }
 
     // config.ini is read off whichever device actually carries it. Now that we know
@@ -420,7 +445,7 @@ int main(int argc, char **argv) {
     // leaves both out.
     u32 diag = settings.diag_stage;
     set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && diag != 7 && diag != 11);
-    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || (diag >= 50 && diag <= 53)));
+    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || (diag >= 50 && diag <= 56)));
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -476,6 +501,7 @@ int main(int argc, char **argv) {
     //   51    the normal preboot hold, with the IPL drawing 480 lines
     //   52    as 50, with the loader starting the console's audio early (silence)
     //   53    as 50, with the loader starting the console's audio early (faint noise)
+    //   54-56 as 50, with the loader playing a soft blip every 250 ms at -20 / -40 / -60 dB
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {

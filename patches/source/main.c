@@ -76,9 +76,10 @@ __attribute_data__ u32 diag_stage = 0;
 // no takeover, no un-blanking -- so the IPL switches its own picture on for the animation.
 // 50: as 49, with the IPL drawing the KunaiGC's full 480 lines (ipl_480_lines, set by the
 // loader). 51: the normal preboot hold, with the IPL drawing 480 lines. 52 / 53: as 50, with
-// the loader starting the console's audio early (silence / faint noise).
+// the loader starting the console's audio early (silence / faint noise). 54-56: as 50, with
+// the loader playing soft blips early (see the loader's main.c).
 static bool diag_hold_left_alone(void) {
-    return diag_stage == 49 || diag_stage == 50 || diag_stage == 52 || diag_stage == 53;
+    return diag_stage == 49 || diag_stage == 50 || (diag_stage >= 52 && diag_stage <= 56);
 }
 //
 // 22 to 30 stop the boot at the same kind of points, but freeze it as it is -- no colour,
