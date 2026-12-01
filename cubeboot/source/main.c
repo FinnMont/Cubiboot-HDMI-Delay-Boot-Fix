@@ -144,6 +144,37 @@ static void early_audio_start(bool noise, s32 amplitude) {
     early_audio_on = true;
 }
 
+// diag_stage 57 / 58: the same -20 dB blips, but kept playing into the IPL instead of being
+// stopped at the handover: the buffer goes in the top of MRAM, above the loader's
+// framebuffer (the IPL keeps below 0x81600000), and the audio DMA, which libOGC's shutdown
+// stops, is started again just before the IPL runs. The DMA repeats the last buffer it was
+// given by itself, so the blips carry on until the IPL stops them or its sound system takes
+// the DMA over.
+static u16 *early_audio_carry_buf = NULL;
+
+static void early_audio_start_carried(void) {
+    u32 start = ((u32)MEM_K1_TO_K0(xfb) + VIDEO_GetFrameBufferSize(rmode) + 31) & ~31;
+    if (start + sizeof(early_audio_buf) > 0x81700000) {
+        early_audio_start(false, 3277); // no room: an ordinary early start instead
+        return;
+    }
+    early_audio_start(false, 3277);
+    AUDIO_StopDMA();
+    AUDIO_RegisterDMACallback(NULL);
+    memcpy((void*)start, early_audio_buf, sizeof(early_audio_buf));
+    DCFlushRange((void*)start, sizeof(early_audio_buf));
+    early_audio_carry_buf = (u16*)start;
+    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(start), sizeof(early_audio_buf));
+    AUDIO_StartDMA();
+    early_audio_on = false; // not stopped at the handover
+}
+
+static void early_audio_rearm_carried(void) {
+    if (early_audio_carry_buf == NULL) return;
+    AUDIO_InitDMA(MEM_VIRTUAL_TO_PHYSICAL(early_audio_carry_buf), sizeof(early_audio_buf));
+    AUDIO_StartDMA();
+}
+
 static void early_audio_stop(void) {
     if (!early_audio_on) return;
     AUDIO_StopDMA();
@@ -283,6 +314,8 @@ int main(int argc, char **argv) {
         case 54: early_audio_start(false, 3277); break; // -20 dB
         case 55: early_audio_start(false, 328); break;  // -40 dB
         case 56: early_audio_start(false, 33); break;   // -60 dB
+        case 57:
+        case 58: early_audio_start_carried(); break;
     }
 
     // config.ini is read off whichever device actually carries it. Now that we know
@@ -445,7 +478,7 @@ int main(int argc, char **argv) {
     // leaves both out.
     u32 diag = settings.diag_stage;
     set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video && diag != 7 && diag != 11);
-    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || (diag >= 50 && diag <= 56)));
+    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video && (diag == 11 || (diag >= 50 && diag <= 58)));
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
@@ -502,6 +535,8 @@ int main(int argc, char **argv) {
     //   52    as 50, with the loader starting the console's audio early (silence)
     //   53    as 50, with the loader starting the console's audio early (faint noise)
     //   54-56 as 50, with the loader playing a soft blip every 250 ms at -20 / -40 / -60 dB
+    //   57    as 54, with the blips carrying on into the IPL (not stopped at the handover)
+    //   58    as 57 with the normal hold, reporting the audio hardware through the IPL's start
     //   8     switch to the interlaced mode before the IPL starts, as the keep480p build
     //         did, to compare
     if (settings.diag_stage == 1) {
@@ -530,6 +565,7 @@ int main(int argc, char **argv) {
     *(volatile u32*)0x800000F4 = bi2Addr;
     *(volatile u32*)0x800000C0 = osctxphys;
     *(volatile u32*)0x800000D4 = osctxvirt;
+    early_audio_rearm_carried(); // diag_stage 57 / 58
 
     /*** Shutdown all threads and exit to this method ***/
     iprintf("IPL BOOTING\n");

@@ -77,9 +77,38 @@ __attribute_data__ u32 diag_stage = 0;
 // 50: as 49, with the IPL drawing the KunaiGC's full 480 lines (ipl_480_lines, set by the
 // loader). 51: the normal preboot hold, with the IPL drawing 480 lines. 52 / 53: as 50, with
 // the loader starting the console's audio early (silence / faint noise). 54-56: as 50, with
-// the loader playing soft blips early (see the loader's main.c).
+// the loader playing soft blips early (see the loader's main.c). 57: the blips carry on into
+// the IPL. 58: as 57 with the normal hold, and a report on the audio hardware (below).
 static bool diag_hold_left_alone(void) {
-    return diag_stage == 49 || diag_stage == 50 || (diag_stage >= 52 && diag_stage <= 56);
+    return diag_stage == 49 || diag_stage == 50 || (diag_stage >= 52 && diag_stage <= 57);
+}
+
+// diag_stage 58: the console's audio hardware at points through the IPL's start-up, shown as
+// hex half a second into the hold. Row 0: marker, which slots were filled (bit n = slot n).
+// Then 4 words a slot: DSP control << 16 | audio DMA control (bit 15 = on, low bits = length
+// in 32-byte blocks), audio DMA blocks left << 16 | the same a millisecond later (different =
+// the DMA is playing), the audio interface control register, audio DMA address. Slots: 0
+// pre_main, 1 get_tvmode, 2-4 the IPL installing its audio interrupt handlers (5, 7, 8),
+// 5 pre_thread_init, 6 pre_menu_init, 7 after menu_init, 8 the hold starting, 9 hold field
+// 1, 10 hold field 30.
+#define DIAG_AUDIO_SLOTS 11
+__attribute_data__ static u32 diag_audio[4 + DIAG_AUDIO_SLOTS * 4] = {0};
+
+static void diag_audio_snap(u32 slot) {
+    if (diag_stage != 58 || slot >= DIAG_AUDIO_SLOTS) return;
+    vu16 *dsp = (vu16*)0xCC005000;
+    vu32 *ai = (vu32*)0xCC006C00;
+    u32 *w = &diag_audio[4 + slot * 4];
+    u16 left0 = dsp[29];
+    u32 t0, t;
+    asm volatile("mftb %0" : "=r"(t0));
+    do { asm volatile("mftb %0" : "=r"(t)); } while (t - t0 < 40500); // ~1 ms
+    u16 left1 = dsp[29];
+    w[0] = ((u32)dsp[5] << 16) | dsp[27];
+    w[1] = ((u32)left0 << 16) | left1;
+    w[2] = ai[0];
+    w[3] = ((u32)dsp[24] << 16) | dsp[25];
+    diag_audio[1] |= 1u << slot;
 }
 //
 // 22 to 30 stop the boot at the same kind of points, but freeze it as it is -- no colour,
@@ -417,6 +446,9 @@ static void keepon_install_viinit_guard(void) {
 
 __attribute_used__ vi_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, vi_irq_handler_t handler) {
     if (interrupt == 5 || interrupt == 7 || interrupt == 8) diag_audio_handler_seen = 1;
+    if (interrupt == 5) diag_audio_snap(2);
+    if (interrupt == 7) diag_audio_snap(3);
+    if (interrupt == 8) diag_audio_snap(4);
     if (diag_stage == 41 && interrupt == OS_INTERRUPT_PI_VI && diag_log_events == 0) {
         u16 now[64];
         diag_log_snapshot(now);
@@ -725,6 +757,7 @@ __attribute_used__ char* resolve_default_folder() {
 }
 
 __attribute_used__ void pre_thread_init() {
+    diag_audio_snap(5);
     if (diag_stage == 24) diag_freeze();
     if (diag_stage == 4) diag_halt(DIAG_BLUE);
     dolphin_ARAMInit();
@@ -771,9 +804,11 @@ __attribute_used__ void pre_thread_init() {
 }
 
 __attribute_used__ void pre_menu_init(int unk) {
+    diag_audio_snap(6);
     if (diag_stage == 25) diag_freeze();
     if (diag_stage == 5) diag_halt(DIAG_MAGENTA);
     menu_init(unk);
+    diag_audio_snap(7);
     if (diag_stage == 27) diag_freeze(); // straight after the IPL's menu_init
 
     // change default menu
@@ -812,10 +847,12 @@ __attribute_used__ void pre_menu_init(int unk) {
     const u32 sound_effect = preboot_sound_effect ? preboot_sound_effect : 0x0b;
     u32 tick_interval = preboot_sound_ticks ? total_frames / preboot_sound_ticks : 0;
     if (tick_interval == 1) tick_interval = 2; // more ticks than fields: every other field
+    diag_audio_snap(8);
     if (diag_stage == 28) diag_freeze(); // just before the preboot hold starts
     for (u32 i = 0; i < total_frames; i++) {
         VIWaitForRetrace();
         if (i == 1) {
+            diag_audio_snap(9);
             if (diag_stage == 29) diag_freeze(); // in the hold, just before the picture is taken over
             // 45: stop straight after the framebuffer is cleared; 46: take over without
             // clearing it; 47: stop inside the takeover before it does anything
@@ -836,6 +873,11 @@ __attribute_used__ void pre_menu_init(int unk) {
             diag_hex_screen(diag48_words, 64);
         }
         if (i == 30 && diag_stage == 26) diag_freeze();
+        if (i == 30 && diag_stage == 58) {
+            diag_audio_snap(10);
+            diag_audio[0] = 0x58585858;
+            diag_hex_screen(diag_audio, 4 + DIAG_AUDIO_SLOTS * 4);
+        }
         if (i == 30 && diag_stage == 36) diag_stripes_over_picture(diag_report_ready ? diag_report_mask : 0x3ff, 10);
         if (i == 30 && diag_stage == 39) diag_stripes_over_picture(keepon_guard_report, 10);
         if (i == 30 && diag_stage == 41) {
@@ -864,6 +906,7 @@ __attribute_used__ void pre_menu_init(int unk) {
 }
 
 __attribute_used__ void pre_main() {
+    diag_audio_snap(0);
     diag_save_good_video(); // the loader's video, for the diagnostic screens (cheap)
     if (diag_stage == 41) diag_log_snapshot(diag_log_regs);
     if (keep_picture_on) keepon_install_viinit_guard(); // diag_stage 37: installed, but always resets
@@ -941,6 +984,7 @@ __attribute_used__ u32 get_tvmode() {
         diag_vi_snapshot(diag_tvmode_regs);
         diag_tvmode_seen = 1;
     }
+    diag_audio_snap(1);
     if (diag_stage == 23) diag_freeze();
     if (diag_stage == 3) diag_halt(DIAG_GREEN);
     return rmode->viTVMode;
