@@ -78,30 +78,41 @@ static GXRModeObj *progressive_mode_for(u32 tvmode) {
 }
 
 // stock_boot (config.ini), on a KunaiGC: restart the console into its own, untouched startup
-// code -- the real stock boot, straight from the console's boot ROM -- e.g. to compare it
-// with Cubiboot's. KunaiGC's loader switches the chip off before it starts Cubiboot (so the
-// console's own ROM can be read), so a reset now should make the boot ROM start the stock
-// startup code instead of the chip's. If the chip switches itself back on at the reset
-// instead, the console comes back here: the word left at the top of memory (which nothing
-// before Cubiboot uses, and which a reset doesn't clear) says so, and this boot goes on as
-// normal rather than resetting again.
-#define STOCK_BOOT_MARK_ADDR 0xC17FFFE0 // uncached
-#define STOCK_BOOT_MARK      0x53544F43 // 'STOC'
+// code -- the real stock boot, straight from the console's boot ROM. KunaiGC's own loaders
+// switch the chip off ("Disable Qoob/KunaiGC") and, when they find nothing to run, exit,
+// expecting the reset that follows to land in Nintendo's startup code; this does the same
+// on purpose: a hot reset with the chip off.
+//
+// If the chip switches itself back on at a reset, the console comes straight back through
+// KunaiGC to here -- which would reset again, forever, too fast for a TV to show anything.
+// So the reset carries a code (the PI's reset code register keeps it through a hot reset,
+// and KunaiGC's stages don't touch it): seeing it here means the reset came back to the
+// KunaiGC. That boot shows a blue screen for 6 seconds, so it's visible, and then goes on
+// normally.
+#define STOCK_BOOT_RESET_CODE 0x0057ACC0
+#define PI_RESET_REG ((vu32*)0xCC003024)
 
 static void stock_boot_restart(void) {
-    vu32 *mark = (vu32*)STOCK_BOOT_MARK_ADDR;
-    if (*mark == STOCK_BOOT_MARK) {
-        *mark = 0;
-        iprintf("stock_boot: came back to the KunaiGC after the reset, booting normally\n");
+    if (((*PI_RESET_REG) >> 3) == STOCK_BOOT_RESET_CODE) {
+        iprintf("stock_boot: came back to the KunaiGC after the reset\n");
+#ifdef VIDEO_ENABLE
+        VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLUE);
+        VIDEO_SetBlack(FALSE);
+        VIDEO_Flush();
+        for (int i = 0; i < 6 * 60; i++) VIDEO_WaitVSync();
+        VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
+        VIDEO_SetBlack(!loader_keeps_running_video);
+        VIDEO_Flush();
+        VIDEO_WaitVSync();
+#endif
         return;
     }
     if (!loader_keeps_running_video) {
         iprintf("stock_boot: only works on a KunaiGC, booting normally\n");
         return;
     }
-    *mark = STOCK_BOOT_MARK;
     iprintf("stock_boot: resetting into the console's own startup code\n");
-    SYS_ResetSystem(SYS_HOTRESET, 0, FALSE);
+    SYS_ResetSystem(SYS_HOTRESET, STOCK_BOOT_RESET_CODE, FALSE);
 }
 
 // this will be used during system init
