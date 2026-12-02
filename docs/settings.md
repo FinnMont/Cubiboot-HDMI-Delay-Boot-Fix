@@ -158,17 +158,6 @@ ticks are heard.
 `preboot_sound_effect` picks the sound: `tick` (default, the cursor tick), `menu_enter`,
 `menu_exit`, `submenu_enter` or `submenu_exit`.
 
-## `stock_boot`
-
-`off` by default. On a KunaiGC, `on` restarts the console straight into its own startup
-screen and boot animation, exactly as they are in the console, with none of Cubiboot's
-changes -- for comparing a stock boot with Cubiboot's, which the KunaiGC can't do by itself
-(with no `ipl.dol` it just shows a black screen). KunaiGC's own loader switches the chip
-off before it starts Cubiboot, so Cubiboot resets the console and its boot ROM should start
-the stock startup code. If the chip switches itself back on at the reset instead, the
-console comes back to Cubiboot, which then shows a blue screen for 6 seconds and boots
-normally rather than resetting again. Set it back to `off` afterwards.
-
 ## `text_scroll`
 
 A game title longer than the info box holds still, then scrolls sideways so the whole name

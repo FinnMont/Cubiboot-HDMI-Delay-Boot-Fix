@@ -77,44 +77,6 @@ static GXRModeObj *progressive_mode_for(u32 tvmode) {
     }
 }
 
-// stock_boot (config.ini), on a KunaiGC: restart the console into its own, untouched startup
-// code -- the real stock boot, straight from the console's boot ROM. KunaiGC's own loaders
-// switch the chip off ("Disable Qoob/KunaiGC") and, when they find nothing to run, exit,
-// expecting the reset that follows to land in Nintendo's startup code; this does the same
-// on purpose: a hot reset with the chip off.
-//
-// If the chip switches itself back on at a reset, the console comes straight back through
-// KunaiGC to here -- which would reset again, forever, too fast for a TV to show anything.
-// So the reset carries a code (the PI's reset code register keeps it through a hot reset,
-// and KunaiGC's stages don't touch it): seeing it here means the reset came back to the
-// KunaiGC. That boot shows a blue screen for 6 seconds, so it's visible, and then goes on
-// normally.
-#define STOCK_BOOT_RESET_CODE 0x0057ACC0
-#define PI_RESET_REG ((vu32*)0xCC003024)
-
-static void stock_boot_restart(void) {
-    if (((*PI_RESET_REG) >> 3) == STOCK_BOOT_RESET_CODE) {
-        iprintf("stock_boot: came back to the KunaiGC after the reset\n");
-#ifdef VIDEO_ENABLE
-        VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLUE);
-        VIDEO_SetBlack(FALSE);
-        VIDEO_Flush();
-        for (int i = 0; i < 6 * 60; i++) VIDEO_WaitVSync();
-        VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-        VIDEO_SetBlack(!loader_keeps_running_video);
-        VIDEO_Flush();
-        VIDEO_WaitVSync();
-#endif
-        return;
-    }
-    if (!loader_keeps_running_video) {
-        iprintf("stock_boot: only works on a KunaiGC, booting normally\n");
-        return;
-    }
-    iprintf("stock_boot: resetting into the console's own startup code\n");
-    SYS_ResetSystem(SYS_HOTRESET, STOCK_BOOT_RESET_CODE, FALSE);
-}
-
 // this will be used during system init
 void *__attribute__((used)) __myArena1Hi = (void*)BS2_BASE_ADDR;
 
@@ -242,7 +204,6 @@ int main(int argc, char **argv) {
     // setup settings
     iprintf("Loading settings\n");
     load_settings();
-    if (settings.stock_boot) stock_boot_restart();
 
     // config.ini is read off whichever device actually carries it. Now that we know
     // what the user asked for, settle which volume the rest of the boot -- IPL dump

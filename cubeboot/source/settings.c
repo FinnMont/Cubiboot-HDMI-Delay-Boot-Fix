@@ -170,7 +170,6 @@ void load_settings() {
     settings.swiss_on_dvd_boot = ini_get_bool(conf, "swiss_on_dvd_boot", 1);
 
     settings.progressive_enabled = ini_get_bool(conf, "force_progressive", 0);
-    settings.stock_boot = ini_get_bool(conf, "stock_boot", 0);
     settings.force_widescreen = ini_get_bool(conf, "force_widescreen", 0);
 
     // preboot delay
