@@ -121,7 +121,11 @@ mode yet when the wait starts, the wait still happens but without the picture.
 The loader keeps the screen blanked while it works. On PicoBoot nothing is shown before the
 black hold, so the TV locks on once, when the hold starts, and carries straight on into the
 animation -- the way a stock boot looks. (On PicoLoader the console's own startup picture
-still comes first.) Error and crash screens still switch the picture on.
+still comes first. With `force_progressive` off, on a PAL IPL, Cubiboot then keeps that
+picture's signal going -- the loader stays in the same format and the IPL skips its video
+reset -- so the TV should lock on only once, to the startup picture. With
+`force_progressive` on, the switch to 480p is a second lock.) Error and crash screens still
+switch the picture on.
 
 On a KunaiGC it's different: the chip's own loader has already switched the console to 480p,
 with a picture on, by the time Cubiboot starts, and the TV locks onto that. So Cubiboot keeps

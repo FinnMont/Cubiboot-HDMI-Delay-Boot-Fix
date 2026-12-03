@@ -68,6 +68,12 @@ GXRModeObj *rmode;
 // (A PicoBoot-style chip starts the loader with the video off: then nothing changes.)
 bool loader_keeps_running_video = false;
 
+// The video was already running interlaced: a console's own IPL started Cubiboot like a
+// disc (PicoLoader, a GC Loader) and the TV has locked onto that picture. The loader stays
+// in the same format, blanked, and with force_progressive off the IPL then skips its video
+// reset too (skip_vi_reset in the patches' main.c), so the TV keeps that one signal.
+static bool loader_found_interlaced_video = false;
+
 static GXRModeObj *progressive_mode_for(u32 tvmode) {
     switch (tvmode) {
         case VI_NTSC:     return &TVNtsc480Prog;
@@ -140,6 +146,8 @@ int main(int argc, char **argv) {
             rmode = running_mode;
             loader_keeps_running_video = true;
         }
+    } else if (video_was_running && VIDEO_GetScanMode() == VI_INTERLACE) {
+        loader_found_interlaced_video = true;
     }
     xfb = MEM_K0_TO_K1(ROUND_UP_1K(get_symbol_value(symshdr, syment, symstringdata, "_patches_end"))); // above patches, below stack
 #ifdef CONSOLE_ENABLE
@@ -360,6 +368,10 @@ int main(int argc, char **argv) {
     set_patch_value(symshdr, syment, symstringdata, "preboot_sound_effect", settings.preboot_sound_effect);
     set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video);
     set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video);
+    // With force_progressive on, the IPL changes the mode anyway, so a running interlaced
+    // picture is left to the reset as before.
+    set_patch_value(symshdr, syment, symstringdata, "skip_vi_reset", loader_keeps_running_video ||
+                    (loader_found_interlaced_video && !settings.progressive_enabled));
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);

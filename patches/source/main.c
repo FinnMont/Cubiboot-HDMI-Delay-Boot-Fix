@@ -76,20 +76,28 @@ extern void (*Jac_PlaySe)(u32);                     // the IPL's sound effect pl
 __attribute_data__ u32 keep_picture_on = 0;
 __attribute_data__ u32 ipl_480_lines = 0;
 
-// KunaiGC: the IPL resets the VI. Right after asking for its video mode (the call
+// skip_vi_reset: the IPL skips its video reset (keepon_install_viinit_guard below) when the
+// VI is already running in the mode it asks for. Set on a KunaiGC (with keep_picture_on),
+// and when the loader found an interlaced picture already running and force_progressive is
+// off -- a console's own IPL starting Cubiboot like a disc (PicoLoader, a GC Loader) leaves
+// one, the TV has locked onto it, and the IPL is about to ask for that same mode. Nothing
+// else changes in that case: the hold and the rest of the IPL's video work as before.
+__attribute_data__ u32 skip_vi_reset = 0;
+
+// The IPL resets the VI. Right after asking for its video mode (the call
 // get_tvmode replaces on PAL IPLs), it hands that mode to the SDK's low-level __VIInit,
 // which notes the TV format at 0x800000CC, resets the VI (sthu of 2 to the DCR, a count
 // to 1000, then 0) and sets it up again in that mode, blanked. (Read off a PAL 1.0 IPL:
 // main calls it at 0x81300524, __VIInit is at 0x81368fcc.) The VI briefly stops, and the
-// TV loses the signal -- even though, on a KunaiGC with force_progressive, the VI is
-// already running in exactly that mode.
+// TV loses the signal -- even when the VI is already running in exactly that mode (see
+// skip_vi_reset above).
 //
-// So before the IPL's main runs, that call is pointed at keepon_low_viinit_guard instead,
-// which skips the reset when the VI is already running in the requested mode, and calls
-// the IPL's own __VIInit otherwise. The call is found as the first bl after the call to
-// get_tvmode, and only taken if its target looks like __VIInit: early on it stores 2 (the
-// reset bit) to the VI's display configuration register. If anything doesn't match,
-// nothing is changed.
+// So before the IPL's main runs (on PAL IPLs: it needs the get_tvmode call), that call is
+// pointed at keepon_low_viinit_guard instead, which skips the reset when the VI is already
+// running in the requested mode, and calls the IPL's own __VIInit otherwise. The call is
+// found as the first bl after the call to get_tvmode, and only taken if its target looks
+// like __VIInit: early on it stores 2 (the reset bit) to the VI's display configuration
+// register. If anything doesn't match, nothing is changed.
 __attribute_data__ static void (*ipl_low_viinit)(u32 mode) = NULL;
 
 static void keepon_patch_word(u32 *addr, u32 value) {
@@ -183,7 +191,7 @@ static void keepon_low_viinit_guard(u32 mode) {
     bool running = (dcr & 0x0001) && !(dcr & 0x0002);
     bool same = running && ((dcr >> 8) & 3) == format && (((dcr >> 2) & 1) != 0) == non_interlaced &&
                 ((vi[54] & 1) != 0) == progressive;
-    if (same && keep_picture_on) {
+    if (same && skip_vi_reset) {
         // the one thing __VIInit does besides programming the VI: note the TV format
         // (0x800000CC, which VIInit and VIConfigure read later)
         *(vu32*)0x800000cc = mode >> 2;
@@ -611,6 +619,8 @@ __attribute_used__ void pre_menu_init(int unk) {
 __attribute_used__ void pre_main() {
     if (keep_picture_on) {
         keepon_save_loader_video(); // the KunaiGC's 480p, as the loader left it
+    }
+    if (skip_vi_reset) {
         keepon_install_viinit_guard();
     }
     OSReport("RUNNING BEFORE MAIN\n");
