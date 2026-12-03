@@ -58,6 +58,188 @@ __attribute_data__ static int fix_pal_ntsc = 0;
 // used for optional delays
 __attribute_data__ u32 preboot_delay_ms = 0;
 __attribute_data__ u32 postboot_delay_ms = 0;
+__attribute_data__ u32 preboot_sound_ticks = 0;     // play a console UI sound N times during the hold, 0 = off
+__attribute_data__ u32 preboot_sound_effect = 0x0b; // which one (IPL sound effect id), default the cursor tick
+extern void (*Jac_PlaySe)(u32);                     // the IPL's sound effect player (reloc, see menu.c)
+
+// KunaiGC: the chip's own loader hands Cubiboot a running 480p picture that the TV has
+// already locked onto, and Cubiboot's loader keeps it (see loader_keeps_running_video in
+// the loader's main.c), setting these two when it does:
+// - keep_picture_on: the IPL keeps that video timing instead of resetting the VI to set up
+//   its own (keepon_install_viinit_guard below), and the preboot hold leaves the IPL's
+//   blanked screen as it is (a blanked VI keeps the same signal going, which the TV and an
+//   HDMI adapter hold on to).
+// - ipl_480_lines: the force_progressive PAL fix uses the full 480 lines instead of 448,
+//   the same size as the KunaiGC's picture, so the HDMI adapter doesn't re-time its output
+//   (a moment of black) when the animation starts.
+// The TV then locks on once, at power-on, and keeps the signal into the animation.
+__attribute_data__ u32 keep_picture_on = 0;
+__attribute_data__ u32 ipl_480_lines = 0;
+
+// skip_vi_reset: the IPL skips its video reset (keepon_install_viinit_guard below) when the
+// VI is already running in the mode it asks for. Set on a KunaiGC (with keep_picture_on),
+// and when the loader found an interlaced picture already running and force_progressive is
+// off -- a console's own IPL starting Cubiboot like a disc (PicoLoader, a GC Loader) leaves
+// one, the TV has locked onto it, and the IPL is about to ask for that same mode. Nothing
+// else changes in that case: the hold and the rest of the IPL's video work as before.
+__attribute_data__ u32 skip_vi_reset = 0;
+
+// The IPL resets the VI. Right after asking for its video mode (the call
+// get_tvmode replaces on PAL IPLs), it hands that mode to the SDK's low-level __VIInit,
+// which notes the TV format at 0x800000CC, resets the VI (sthu of 2 to the DCR, a count
+// to 1000, then 0) and sets it up again in that mode, blanked. (Read off a PAL 1.0 IPL:
+// main calls it at 0x81300524, __VIInit is at 0x81368fcc.) The VI briefly stops, and the
+// TV loses the signal -- even when the VI is already running in exactly that mode (see
+// skip_vi_reset above).
+//
+// So before the IPL's main runs (on PAL IPLs: it needs the get_tvmode call), that call is
+// pointed at keepon_low_viinit_guard instead, which skips the reset when the VI is already
+// running in the requested mode, and calls the IPL's own __VIInit otherwise. The call is
+// found as the first bl after the call to get_tvmode, and only taken if its target looks
+// like __VIInit: early on it stores 2 (the reset bit) to the VI's display configuration
+// register. If anything doesn't match, nothing is changed.
+__attribute_data__ static void (*ipl_low_viinit)(u32 mode) = NULL;
+
+static void keepon_patch_word(u32 *addr, u32 value) {
+    *addr = value;
+    asm volatile("dcbst 0,%0\n\tsync\n\ticbi 0,%0\n\tisync" : : "r"(addr) : "memory");
+}
+
+static u32 *keepon_bl_target(u32 *p) {
+    u32 ins = *p;
+    if ((ins & 0xfc000003) != 0x48000001) return NULL; // bl
+    s32 off = ins & 0x03fffffc;
+    if (off & 0x02000000) off |= 0xfc000000;
+    return (u32*)((u32)p + off);
+}
+
+static u32 keepon_make_bl(u32 *from, void *to) {
+    return 0x48000001 | (((u32)to - (u32)from) & 0x03fffffc);
+}
+
+// Does the code at fn store 2 to the VI's DCR (0xCC002002) within its first instructions?
+// Follows the constant each register holds (lis / li / addi / addis / ori, or a word
+// loaded from the IPL's small data areas), and forgets a register as soon as anything
+// else could have written it.
+static bool keepon_looks_like_viinit(u32 *fn) {
+    u32 r2, r13;
+    asm volatile("mr %0,2" : "=r"(r2));
+    asm volatile("mr %0,13" : "=r"(r13));
+    u32 known = 0;
+    u32 val[32];
+    for (u32 *p = fn; p < fn + 64; p++) {
+        u32 ins = *p;
+        u32 op = ins >> 26;
+        u32 rd = (ins >> 21) & 31, ra = (ins >> 16) & 31;
+        u32 uimm = ins & 0xffff;
+        s32 simm = (s16)uimm;
+        if (ins == 0x4e800020) break; // blr
+
+        if (op == 14 || op == 15) { // addi / addis (li / lis with ra = 0)
+            if (ra == 0 || (known & (1u << ra))) {
+                u32 from = ra == 0 ? 0 : val[ra];
+                val[rd] = from + (op == 15 ? (uimm << 16) : (u32)simm);
+                known |= 1u << rd;
+            } else {
+                known &= ~(1u << rd);
+            }
+            continue;
+        }
+        if (op == 24 || op == 25) { // ori / oris ra, rs(=rd field), uimm
+            if (known & (1u << rd)) {
+                val[ra] = val[rd] | (op == 25 ? (uimm << 16) : uimm);
+                known |= 1u << ra;
+            } else {
+                known &= ~(1u << ra);
+            }
+            continue;
+        }
+        if (op == 32 && (ra == 13 || ra == 2)) { // lwz rd, d(r13 / r2)
+            val[rd] = *(u32*)((ra == 13 ? r13 : r2) + simm);
+            known |= 1u << rd;
+            continue;
+        }
+        if (op == 44 || op == 45) { // sth / sthu rs(=rd), d(ra)
+            if ((known & (1u << ra)) && val[ra] + (u32)simm == 0xcc002002 &&
+                (known & (1u << rd)) && val[rd] == 2) {
+                return true;
+            }
+            if (op == 45 && (known & (1u << ra))) val[ra] += (u32)simm; // update form
+            continue;
+        }
+        u32 w = 0; // registers this instruction may write
+        if (op == 18 && (ins & 1)) w = 0x1ff9u;                              // bl
+        else if (op == 31) w = (1u << rd) | (1u << ra);
+        else if (op == 20 || op == 21 || op == 23 || (op >= 24 && op <= 29)) w = 1u << ra;
+        else if ((op >= 7 && op <= 15) || (op >= 32 && op <= 35) || (op >= 40 && op <= 43) || op == 46) w = 1u << rd;
+        if (op == 33 || op == 35 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 47) w |= 1u << ra;
+        known &= ~w;
+    }
+    return false;
+}
+
+__attribute_used__ u32 get_tvmode(); // below
+
+// Runs in place of the IPL's __VIInit(mode).
+static void keepon_low_viinit_guard(u32 mode) {
+    vu16 *vi = (vu16*)0xCC002000;
+    u16 dcr = vi[1];
+    u32 vi_mode = (mode >> 2) & 7;
+    bool progressive = (mode & 2) != 0;
+    bool non_interlaced = progressive || (mode & 1);
+    u32 format = (vi_mode == VI_PAL || vi_mode == VI_MPAL) ? vi_mode : VI_NTSC; // as __VIInit sets it
+    bool running = (dcr & 0x0001) && !(dcr & 0x0002);
+    bool same = running && ((dcr >> 8) & 3) == format && (((dcr >> 2) & 1) != 0) == non_interlaced &&
+                ((vi[54] & 1) != 0) == progressive;
+    if (same && skip_vi_reset) {
+        // the one thing __VIInit does besides programming the VI: note the TV format
+        // (0x800000CC, which VIInit and VIConfigure read later)
+        *(vu32*)0x800000cc = mode >> 2;
+        return; // already running in exactly this mode: no reset
+    }
+    ipl_low_viinit(mode);
+}
+
+static void keepon_install_viinit_guard(void) {
+    u32 *call = NULL;
+    for (u32 *p = (u32*)0x81300000; p < (u32*)0x81302000; p++) {
+        if (keepon_bl_target(p) == (u32*)get_tvmode) { call = p; break; }
+    }
+    if (call == NULL) return;
+
+    u32 *next = NULL;
+    for (u32 *p = call + 1; p < call + 12; p++) {
+        if (keepon_bl_target(p) != NULL) { next = p; break; }
+        if (*p == 0x4e800020) break;
+    }
+    if (next == NULL) return;
+
+    u32 *target = keepon_bl_target(next);
+    if ((u32)target < 0x81300000 || (u32)target >= 0x81400000) return;
+    if (!keepon_looks_like_viinit(target)) return;
+
+    ipl_low_viinit = (void (*)(u32))target;
+    keepon_patch_word(next, keepon_make_bl(next, keepon_low_viinit_guard));
+}
+
+// Every __OSSetInterruptHandler goes through here (patch.s). It does what the IPL's own
+// does (swap the entry in the OS's handler table), and on a KunaiGC, as the IPL installs
+// its VI handler, makes sure the VI's vertical settings are still the loader's
+// (keepon_undo_vertical in video.c).
+typedef void (*os_irq_handler_t)(s16 interrupt, void *context);
+#define OS_INTERRUPT_PI_VI 24
+#define OS_INTERRUPT_HANDLER_TABLE ((os_irq_handler_t*)0x80003040)
+
+__attribute_used__ os_irq_handler_t keep_picture_set_interrupt_handler(s16 interrupt, os_irq_handler_t handler) {
+    os_irq_handler_t *table = OS_INTERRUPT_HANDLER_TABLE;
+    os_irq_handler_t old = table[interrupt];
+    if (interrupt == OS_INTERRUPT_PI_VI && keep_picture_on && handler != NULL) {
+        keepon_undo_vertical();
+    }
+    table[interrupt] = handler;
+    return old;
+}
+
 __attribute_data__ u64 completed_time = 0;
 
 // used to start game
@@ -390,29 +572,57 @@ __attribute_used__ void pre_menu_init(int unk) {
     // Delay before the boot animation, so a TV / GCVideo has time to lock onto the signal.
     // Waiting on retrace rather than the time base keeps VI running through the wait.
     //
-    // VI running is not enough on its own, though: the IPL keeps the screen blanked until
-    // the first frame of the animation, and a blanked VI sends zero active lines -- no
-    // picture at all -- so a GCVideo-based HDMI adapter has nothing to lock onto and the
-    // TV only starts syncing once the animation is already playing. So after the first
-    // couple of fields (letting the IPL's own video setup reach the hardware) the wait
-    // shows a real, solid black picture in the IPL's own mode, and right after the last
-    // field every register is put back as the IPL left it. See preboot_signal_begin().
+    // VI running is not enough on its own, though, when the video only starts here: the
+    // IPL keeps the screen blanked until the first frame of the animation, so a
+    // GCVideo-based HDMI adapter has had no picture to lock onto yet and the TV would only
+    // start syncing once the animation is already playing. So after the first couple of
+    // fields (letting the IPL's own video setup reach the hardware) the wait shows a real,
+    // solid black picture in exactly the size and position the IPL will use, and hands
+    // that picture straight over to the animation, so the TV never has to re-sync in
+    // between. See preboot_signal_begin().
+    //
+    // On a KunaiGC (keep_picture_on) the TV has been locked onto the same 480p since
+    // power-on, and the blanked screen keeps that signal going, so the wait leaves the
+    // picture alone: switching a black picture on would only be one more change for the
+    // HDMI adapter.
     const u32 fields_per_sec = rmode->viTVMode >> 2 == VI_NTSC ? 60 : 50;
     const u32 total_frames = ((u64)preboot_delay_ms * fields_per_sec) / 1000;
+    //
+    // Some TVs also keep their speakers muted on a cold start until they hear real sound,
+    // then take a few seconds to unmute -- so the start of the animation's sound is lost
+    // however long the hold is (silence doesn't wake them, and the IPL's sound system is
+    // already running here, streaming silence). preboot_sound_ticks plays one of the
+    // IPL's own UI sounds N times spread across the hold, through its own sound player,
+    // so the TV has unmuted before the animation's sound starts. (Measured on a Sony TV
+    // behind a GCVideo HDMI adapter: sound in roughly the first 2 s after the TV locks
+    // onto the picture is ignored, and from then on it unmutes about 2.5 s after it hears
+    // sound -- so sound earlier than that buys nothing, and the animation's sound is only
+    // complete if the animation starts about 4.5 s after the TV locked on.)
     bool holding_picture = false;
+    const u32 sound_effect = preboot_sound_effect ? preboot_sound_effect : 0x0b;
+    u32 tick_interval = preboot_sound_ticks ? total_frames / preboot_sound_ticks : 0;
+    if (tick_interval == 1) tick_interval = 2; // more ticks than fields: every other field
     for (u32 i = 0; i < total_frames; i++) {
         VIWaitForRetrace();
-        if (i == 1) {
-            holding_picture = preboot_signal_begin(rmode->viTVMode, rmode->viHeight, rmode->viYOrigin);
+        if (i == 1 && !keep_picture_on) {
+            holding_picture = preboot_signal_begin(rmode->viTVMode, rmode->viHeight);
+        }
+        if (tick_interval && i % tick_interval == 1) {
+            Jac_PlaySe(sound_effect);
         }
     }
     if (holding_picture) {
-        // Still right after the last retrace: back to the IPL's own (blanked) state.
         preboot_signal_end();
     }
 }
 
 __attribute_used__ void pre_main() {
+    if (keep_picture_on) {
+        keepon_save_loader_video(); // the KunaiGC's 480p, as the loader left it
+    }
+    if (skip_vi_reset) {
+        keepon_install_viinit_guard();
+    }
     OSReport("RUNNING BEFORE MAIN\n");
 
     OSReport("efbHeight = %u\n", rmode->efbHeight);
@@ -429,6 +639,14 @@ __attribute_used__ void pre_main() {
             rmode->viYOrigin = 16;
             rmode->viWidth = 640;
             rmode->viHeight = 448;
+            if (ipl_480_lines) {
+                // the full 480 lines, the same size and position as a KunaiGC's own 480p,
+                // so GCVideo doesn't have to re-time its output when the IPL takes over
+                rmode->efbHeight = 240;
+                rmode->xfbHeight = 480;
+                rmode->viYOrigin = 0;
+                rmode->viHeight = 480;
+            }
         }
 
         // sample points arranged in increasing Y order

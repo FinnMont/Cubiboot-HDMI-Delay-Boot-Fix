@@ -522,6 +522,25 @@ static bool check_file_hidden(const char *name) {
     return false;
 }
 
+// A KunaiGC keeps its own files on the root of the same SD card: its KUNAIGC folder (with
+// the ipl.dol it boots) and the programs it starts when a button is held at power-on
+// (/a.dol, /b.dol, /x.dol, /y.dol, /left.dol, /right.dol, /up.dol -- see KunaiLoader). None
+// of them is something to launch from this menu, so they're left out of the root's list.
+// (Anything else can be hidden by giving it the hidden attribute, or a name starting with
+// a dot.)
+static char *kunaigc_root_names[] = {
+    "KUNAIGC",
+    "a.dol", "b.dol", "x.dol", "y.dol", "left.dol", "right.dol", "up.dol",
+};
+
+static bool check_root_file_hidden(const char *dir, const char *name) {
+    if (strcmp(dir, "/") != 0) return false;
+    for (int i = 0; i < countof(kunaigc_root_names); i++) {
+        if (strcasecmp(name, kunaigc_root_names[i]) == 0) return true;
+    }
+    return false;
+}
+
 int gm_cmp_path_entry(const void* ptr_a, const void* ptr_b){
     const gm_path_entry_t *obj_a = *(gm_path_entry_t**)ptr_a;
     const gm_path_entry_t *obj_b = *(gm_path_entry_t**)ptr_b;
@@ -573,6 +592,7 @@ gm_list_info gm_list_files(const char *target_dir) {
         if (ent.name[0] == 0) break; // end of directory
         if (ent.attrib & FILE_ATTRIB_FLAG_HIDDEN) continue; // skip hidden files
         if (check_file_hidden(ent.name)) continue; // skip hidden files
+        if (check_root_file_hidden(target_dir, ent.name)) continue; // a KunaiGC's own files
 
         // only check file ext for now
         gm_file_type_t file_type = GM_FILE_TYPE_UNKNOWN;

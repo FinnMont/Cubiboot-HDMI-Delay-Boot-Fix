@@ -23,6 +23,7 @@
 
 extern GXRModeObj *rmode;
 extern void *xfb;
+extern bool loader_keeps_running_video;
 
 #define IPL_ROM_FONT_SJIS	0x1AFF00
 #define DECRYPT_START		0x100
@@ -83,6 +84,28 @@ extern u32 diff_msec(s64 start,s64 end);
 
 static bool valid = false;
 
+// KunaiGC: the chip sits in front of the console's IPL ROM and answers its reads with its own
+// flash until it is told to step aside. KunaiLoader does that at power-on, but by the time an
+// In-Game Reset runs this loader again the ROM read no longer matched a known IPL, while the
+// same read straight after this command did. So the ROM is always read after sending it.
+// It is the switch-off command KunaiLoader and Swiss send (Swiss on every console, while
+// probing for a KunaiGC), so it does nothing on a console without one.
+static void kunaigc_rom_passthrough(void) {
+    u32 cmd = 0xc0000000;
+    u32 arg = 6 << 24;
+    if (!EXI_Lock(EXI_CHANNEL_0, EXI_DEVICE_1, NULL)) return;
+    if (!EXI_Select(EXI_CHANNEL_0, EXI_DEVICE_1, EXI_SPEED8MHZ)) {
+        EXI_Unlock(EXI_CHANNEL_0);
+        return;
+    }
+    EXI_Imm(EXI_CHANNEL_0, &cmd, 4, EXI_WRITE, NULL);
+    EXI_Sync(EXI_CHANNEL_0);
+    EXI_Imm(EXI_CHANNEL_0, &arg, 4, EXI_WRITE, NULL);
+    EXI_Sync(EXI_CHANNEL_0);
+    EXI_Deselect(EXI_CHANNEL_0);
+    EXI_Unlock(EXI_CHANNEL_0);
+}
+
 void post_ipl_loaded() {
     iprintf("IPL index = %d\n", bios_index);
 
@@ -90,6 +113,10 @@ void post_ipl_loaded() {
     iprintf("IPL %s loaded...\n", current_bios->name);
 
     if (current_bios->type == IPL_PAL && VIDEO_GetCurrentTvMode() == VI_NTSC) {
+        // When the loader is keeping a KunaiGC's 480p it stays there and hands the IPL 480p
+        // (see loader_keeps_running_video in main.c).
+        if (loader_keeps_running_video) return;
+
         iprintf("Switching to VI to PAL\n");
         if (current_bios->version == IPL_PAL_11) {
             rmode = &TVPal528IntDf;
@@ -99,7 +126,7 @@ void post_ipl_loaded() {
         VIDEO_Configure(rmode);
         VIDEO_SetNextFramebuffer(xfb);
         VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-        VIDEO_SetBlack(FALSE);
+        VIDEO_SetBlack(TRUE); // stays blanked, like the loader's own setup in main.c
         VIDEO_Flush();
         VIDEO_WaitVSync();
         if(rmode->viTVMode&VI_NON_INTERLACE) VIDEO_WaitVSync();
@@ -187,6 +214,9 @@ void load_ipl(bool is_running_dolphin) {
 
     ARAMFetch((void*)BS2_BASE_ADDR, (void*)0xe00000, 0x200000);
 
+    // before ensure_ipl_loaded reads the ROM (see kunaigc_rom_passthrough)
+    if (!is_running_dolphin) kunaigc_rom_passthrough();
+
     extern void ensure_ipl_loaded(uint8_t* bios_buffer);
     ensure_ipl_loaded(bios_buffer);
 
@@ -215,7 +245,10 @@ void load_ipl(bool is_running_dolphin) {
     u32 sda = get_sda_address();
     iprintf("Read BS2 sda=%08x\n", sda);
 
-    u32 crc = tinf_crc32((void*)BS2_BASE_ADDR, metadata.code_size);
+    // a bad read gives a nonsense size: cap it at the image, so the check fails instead of
+    // the CRC running off the end of memory
+    u32 code_size = metadata.code_size <= IPL_SIZE ? metadata.code_size : 0;
+    u32 crc = tinf_crc32((void*)BS2_BASE_ADDR, code_size);
     iprintf("Read BS2 crc=%08x\n", crc);
 
     valid = false;

@@ -19,6 +19,8 @@ menu_start_color = ff2d55       # hex color code
 cube_logo = /logo.raw           # your art instead of the "GAMECUBE" boot text (raw RGBA8 352x40)
 preboot_delay_ms = 3000         # wait before the boot animation, in milliseconds
 postboot_delay_ms = 2000        # hold the last frame before the game boots
+preboot_sound_ticks = 2         # play a menu sound N times during the preboot hold (wakes a muted TV)
+preboot_sound_effect = tick     # which: tick | menu_enter | menu_exit | submenu_enter | submenu_exit
 force_widescreen = on           # render the menu anamorphic for a 16:9 TV
 force_progressive = on          # menu in 480p -- IPL 1.1/1.2 only, no-op on IPL 1.0
 swiss_on_dvd_boot = off         # boot physical discs with the console instead of Swiss
@@ -104,9 +106,61 @@ How it works, and how it interacts with `default_folder`:
 ## `preboot_delay_ms` and `postboot_delay_ms`
 
 Both in milliseconds, both `0` by default. `preboot_delay_ms` waits before the boot
-animation, holding a live video signal, so a TV or GCVideo has time to lock on before the
-animation starts. `postboot_delay_ms` holds the last frame after picking a game, before it
-boots.
+animation, showing a solid black picture, so a TV or GCVideo has time to lock on before the
+animation starts. (The IPL itself keeps the screen blanked -- no picture at all -- until the
+animation's first frame, which an HDMI adapter treats as no signal; the wait switches a real
+black picture on for its length.) `postboot_delay_ms` holds the last frame after picking a
+game, before it boots.
+
+The black picture has exactly the size and position of the animation's picture and carries
+straight on into it, so the TV locks on once, at the start of the wait, and doesn't have to
+re-sync when the animation begins. Locking on takes a TV a second or so, which comes out of
+the wait, so `2000` is a good starting point. If the console isn't in the animation's video
+mode yet when the wait starts, the wait still happens but without the picture.
+
+The loader keeps the screen blanked while it works. On PicoBoot nothing is shown before the
+black hold, so the TV locks on once, when the hold starts, and carries straight on into the
+animation -- the way a stock boot looks. (On PicoLoader the console's own startup picture
+still comes first. With `force_progressive` off, on a PAL IPL, Cubiboot then keeps that
+picture's signal going -- the loader stays in the same format and the IPL skips its video
+reset -- so the TV should lock on only once, to the startup picture. With
+`force_progressive` on, the switch to 480p is a second lock.) Error and crash screens still
+switch the picture on.
+
+On a KunaiGC it's different: the chip's own loader has already switched the console to 480p,
+with a picture on, by the time Cubiboot starts, and the TV locks onto that. So Cubiboot keeps
+that exact signal all the way into the animation instead: the loader stays in the same mode
+with a black picture, the console's startup code is stopped from resetting the video, and
+with `force_progressive` on a PAL IPL the animation uses the full 480 lines (instead of 448),
+the same size as the KunaiGC's picture, so an HDMI adapter like GCVideo doesn't re-time its
+output when it starts. The TV locks on once, at power-on, and the black hold leaves the
+screen as it is (no black picture is switched on, since that would be one more change). The
+TV has usually locked on before the hold starts, so on a KunaiGC the hold is only needed for
+the sound -- see below.
+
+## `preboot_sound_ticks` and `preboot_sound_effect`
+
+Some TVs keep their speakers muted on a cold start until they hear real sound, then take a
+few seconds to unmute, so the start of the boot animation's sound is cut off however long
+`preboot_delay_ms` is. `preboot_sound_ticks` plays one of the console's own menu sounds that
+many times, spread evenly across the `preboot_delay_ms` hold, so the TV has unmuted before
+the animation's sound starts. `0` (default) is off, at most `20`. The first one plays as the
+hold starts, while the TV is still locking on, so it's usually swallowed; the rest are what
+wake the TV, and the TV then needs a couple of seconds to unmute. `preboot_delay_ms = 4000`
+with `3` ticks plays them about 1.3 s apart, the last well clear of the animation.
+
+On a KunaiGC, where the TV has been locked onto the picture since power-on (see above), the
+first tick is what counts. Measured on a Sony TV behind a GCVideo HDMI adapter (and an
+mClassic): on a cold start the TV ignores sound for roughly the first 2 seconds after it
+locks onto the picture, then unmutes about 2.5 seconds after it hears sound, so the
+animation's sound is only complete if the animation starts about 4.5 seconds after the TV
+locked on. Playing sound any earlier doesn't help. The hold starts about 2 seconds after the
+TV locks on, so `preboot_delay_ms = 2500` with `2` ticks was just enough; `2750` leaves some
+margin for cold starts that run a little faster. On a warm start (the TV already unmuted) the
+ticks are heard.
+
+`preboot_sound_effect` picks the sound: `tick` (default, the cursor tick), `menu_enter`,
+`menu_exit`, `submenu_enter` or `submenu_exit`.
 
 ## `text_scroll`
 

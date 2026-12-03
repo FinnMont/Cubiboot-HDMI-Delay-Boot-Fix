@@ -59,6 +59,30 @@ extern const void _end;
 void *xfb;
 GXRModeObj *rmode;
 
+// KunaiGC: the chip's own loader has already switched the console to 480p, with a picture
+// on, by the time Cubiboot starts, and the TV has locked onto it. Every change of video
+// mode from here on would make the TV (and an HDMI adapter in front of it) lock on again,
+// so the loader keeps that exact mode, with a black picture, and hands it to the IPL as it
+// is; the IPL patches then keep it too (keep_picture_on and ipl_480_lines in the patches'
+// main.c). The TV locks on once, at power-on, and keeps the signal into the animation.
+// (A PicoBoot-style chip starts the loader with the video off: then nothing changes.)
+bool loader_keeps_running_video = false;
+
+// The video was already running interlaced: a console's own IPL started Cubiboot like a
+// disc (PicoLoader, a GC Loader) and the TV has locked onto that picture. The loader stays
+// in the same format, blanked, and with force_progressive off the IPL then skips its video
+// reset too (skip_vi_reset in the patches' main.c), so the TV keeps that one signal.
+static bool loader_found_interlaced_video = false;
+
+static GXRModeObj *progressive_mode_for(u32 tvmode) {
+    switch (tvmode) {
+        case VI_NTSC:     return &TVNtsc480Prog;
+        case VI_EURGB60:  return &TVEurgb60Hz480Prog;
+        case VI_MPAL:     return &TVMpal480Prog;
+        default:          return NULL; // PAL 576p: not something a chip's loader leaves
+    }
+}
+
 // this will be used during system init
 void *__attribute__((used)) __myArena1Hi = (void*)BS2_BASE_ADDR;
 
@@ -96,6 +120,8 @@ int main(int argc, char **argv) {
     Elf32_Sym* syment = (Elf32_Sym*) (addr + symshdr->sh_offset);
 
 #ifdef VIDEO_ENABLE
+    // Is the video already running? (see loader_keeps_running_video)
+    bool video_was_running = (*(vu16*)0xCC002002) & 1;
 	VIDEO_Init();
     // rmode = VIDEO_GetPreferredMode(NULL);
     // rmode = &TVNtsc480IntDf;
@@ -114,6 +140,15 @@ int main(int argc, char **argv) {
             rmode = &TVEurgb60Hz480IntDf;
             break;
     }
+    if (video_was_running && VIDEO_GetScanMode() == VI_PROGRESSIVE) {
+        GXRModeObj *running_mode = progressive_mode_for(tvmode);
+        if (running_mode != NULL) {
+            rmode = running_mode;
+            loader_keeps_running_video = true;
+        }
+    } else if (video_was_running && VIDEO_GetScanMode() == VI_INTERLACE) {
+        loader_found_interlaced_video = true;
+    }
     xfb = MEM_K0_TO_K1(ROUND_UP_1K(get_symbol_value(symshdr, syment, symstringdata, "_patches_end"))); // above patches, below stack
 #ifdef CONSOLE_ENABLE
 	console_init(xfb,20,20,rmode->fbWidth,rmode->xfbHeight,rmode->fbWidth*VI_DISPLAY_PIX_SZ);
@@ -121,10 +156,16 @@ int main(int argc, char **argv) {
 	VIDEO_Configure(rmode);
 	VIDEO_SetNextFramebuffer(xfb);
     VIDEO_ClearFrameBuffer(rmode, xfb, COLOR_BLACK);
-	VIDEO_SetBlack(FALSE);
+	// The loader shows nothing. Normally the screen stays blanked: a picture here would
+	// only make a TV / HDMI adapter lock on and then lose the signal again when the IPL
+	// resets the video a moment later. When it keeps a KunaiGC's 480p (see
+	// loader_keeps_running_video) it shows a black picture instead, so the TV keeps the
+	// signal it already has. Error and crash screens switch the picture on themselves
+	// (see halt.c).
+	VIDEO_SetBlack(!loader_keeps_running_video);
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
-    if (rmode->viTVMode & VI_NON_INTERLACE) {
+    if ((rmode->viTVMode & 0x03) != VI_INTERLACE) {
         VIDEO_WaitVSync();
     }
     else {
@@ -323,6 +364,14 @@ int main(int argc, char **argv) {
 
     set_patch_value(symshdr, syment, symstringdata, "preboot_delay_ms", settings.preboot_delay_ms);
     set_patch_value(symshdr, syment, symstringdata, "postboot_delay_ms", settings.postboot_delay_ms);
+    set_patch_value(symshdr, syment, symstringdata, "preboot_sound_ticks", settings.preboot_sound_ticks);
+    set_patch_value(symshdr, syment, symstringdata, "preboot_sound_effect", settings.preboot_sound_effect);
+    set_patch_value(symshdr, syment, symstringdata, "keep_picture_on", loader_keeps_running_video);
+    set_patch_value(symshdr, syment, symstringdata, "ipl_480_lines", loader_keeps_running_video);
+    // With force_progressive on, the IPL changes the mode anyway, so a running interlaced
+    // picture is left to the reset as before.
+    set_patch_value(symshdr, syment, symstringdata, "skip_vi_reset", loader_keeps_running_video ||
+                    (loader_found_interlaced_video && !settings.progressive_enabled));
 
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_enabled", settings.text_scroll_enabled);
     set_patch_value(symshdr, syment, symstringdata, "text_scroll_delay_s", settings.text_scroll_delay_s);
