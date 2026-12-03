@@ -200,26 +200,28 @@ static void keepon_low_viinit_guard(u32 mode) {
     ipl_low_viinit(mode);
 }
 
-static void keepon_install_viinit_guard(void) {
+// Returns whether the guard is in place.
+static bool keepon_install_viinit_guard(void) {
     u32 *call = NULL;
     for (u32 *p = (u32*)0x81300000; p < (u32*)0x81302000; p++) {
         if (keepon_bl_target(p) == (u32*)get_tvmode) { call = p; break; }
     }
-    if (call == NULL) return;
+    if (call == NULL) return false; // not a PAL IPL: no get_tvmode call to start from
 
     u32 *next = NULL;
     for (u32 *p = call + 1; p < call + 12; p++) {
         if (keepon_bl_target(p) != NULL) { next = p; break; }
         if (*p == 0x4e800020) break;
     }
-    if (next == NULL) return;
+    if (next == NULL) return false;
 
     u32 *target = keepon_bl_target(next);
-    if ((u32)target < 0x81300000 || (u32)target >= 0x81400000) return;
-    if (!keepon_looks_like_viinit(target)) return;
+    if ((u32)target < 0x81300000 || (u32)target >= 0x81400000) return false;
+    if (!keepon_looks_like_viinit(target)) return false;
 
     ipl_low_viinit = (void (*)(u32))target;
     keepon_patch_word(next, keepon_make_bl(next, keepon_low_viinit_guard));
+    return true;
 }
 
 // Every __OSSetInterruptHandler goes through here (patch.s). It does what the IPL's own
@@ -620,8 +622,14 @@ __attribute_used__ void pre_main() {
     if (keep_picture_on) {
         keepon_save_loader_video(); // the KunaiGC's 480p, as the loader left it
     }
-    if (skip_vi_reset) {
-        keepon_install_viinit_guard();
+    if (skip_vi_reset && !keepon_install_viinit_guard()) {
+        // No guard (an NTSC IPL, or the call didn't look right): the IPL resets the video
+        // as it always has, so there is no running picture left to keep. Everything goes
+        // back to the normal path -- the hold switches its black picture on, and the
+        // loader's settings are never put back.
+        keep_picture_on = 0;
+        ipl_480_lines = 0;
+        skip_vi_reset = 0;
     }
     OSReport("RUNNING BEFORE MAIN\n");
 
