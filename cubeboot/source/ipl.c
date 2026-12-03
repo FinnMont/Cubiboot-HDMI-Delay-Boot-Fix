@@ -85,11 +85,11 @@ extern u32 diff_msec(s64 start,s64 end);
 static bool valid = false;
 
 // KunaiGC: the chip sits in front of the console's IPL ROM and answers its reads with its own
-// flash until it is told to step aside. KunaiLoader does that on every boot, so the first read
-// gets the real ROM; a read that comes later (an In-Game Reset runs this loader again) can fail
-// the CRC check even so. Sending the same switch-off command again and re-reading is tried
-// before giving up. It is the command KunaiLoader and Swiss send (Swiss on every console, while
-// probing for a KunaiGC), and it is only sent here once the check has already failed.
+// flash until it is told to step aside. KunaiLoader does that at power-on, but by the time an
+// In-Game Reset runs this loader again the ROM read no longer matched a known IPL, while the
+// same read straight after this command did. So the ROM is always read after sending it.
+// It is the switch-off command KunaiLoader and Swiss send (Swiss on every console, while
+// probing for a KunaiGC), so it does nothing on a console without one.
 static void kunaigc_rom_passthrough(void) {
     u32 cmd = 0xc0000000;
     u32 arg = 6 << 24;
@@ -104,36 +104,6 @@ static void kunaigc_rom_passthrough(void) {
     EXI_Sync(EXI_CHANNEL_0);
     EXI_Deselect(EXI_CHANNEL_0);
     EXI_Unlock(EXI_CHANNEL_0);
-}
-
-// Size of the BS2 code now at BS2_BASE_ADDR, read from its own header (as ensure_ipl_loaded
-// does). A bad read gives a nonsense size, so anything past the image counts as 0: the CRC
-// then simply fails instead of running off the end of memory.
-static u32 bs2_code_size(u32 code_size) {
-    return code_size <= IPL_SIZE ? code_size : 0;
-}
-
-static u32 bs2_header_code_size(void) {
-    u32 code_end_addr = (*(u32*)0x81300310 == BS2_BASE_ADDR) ? *(u32*)0x81300324 : *(u32*)0x8130039c;
-    return bs2_code_size(code_end_addr - BS2_BASE_ADDR);
-}
-
-// Finds the BS2 now at BS2_BASE_ADDR in bios_table (sets bios_index).
-static bool bs2_identify(u32 code_size, u32 *crc_out) {
-    u32 sda = get_sda_address();
-    iprintf("Read BS2 sda=%08x\n", sda);
-
-    u32 crc = tinf_crc32((void*)BS2_BASE_ADDR, bs2_code_size(code_size));
-    iprintf("Read BS2 crc=%08x\n", crc);
-    *crc_out = crc;
-
-    for(int i = 0; i < sizeof(bios_table) / sizeof(bios_table[0]); i++) {
-        if(bios_table[i].dirty_crc == crc && bios_table[i].sda == sda) {
-            bios_index = i;
-            return true;
-        }
-    }
-    return false;
 }
 
 void post_ipl_loaded() {
@@ -244,6 +214,9 @@ void load_ipl(bool is_running_dolphin) {
 
     ARAMFetch((void*)BS2_BASE_ADDR, (void*)0xe00000, 0x200000);
 
+    // before ensure_ipl_loaded reads the ROM (see kunaigc_rom_passthrough)
+    if (!is_running_dolphin) kunaigc_rom_passthrough();
+
     extern void ensure_ipl_loaded(uint8_t* bios_buffer);
     ensure_ipl_loaded(bios_buffer);
 
@@ -269,8 +242,23 @@ void load_ipl(bool is_running_dolphin) {
     }
 #endif
 
-    u32 crc = 0;
-    valid = bs2_identify(metadata.code_size, &crc);
+    u32 sda = get_sda_address();
+    iprintf("Read BS2 sda=%08x\n", sda);
+
+    // a bad read gives a nonsense size: cap it at the image, so the check fails instead of
+    // the CRC running off the end of memory
+    u32 code_size = metadata.code_size <= IPL_SIZE ? metadata.code_size : 0;
+    u32 crc = tinf_crc32((void*)BS2_BASE_ADDR, code_size);
+    iprintf("Read BS2 crc=%08x\n", crc);
+
+    valid = false;
+    for(int i = 0; i < sizeof(bios_table) / sizeof(bios_table[0]); i++) {
+        if(bios_table[i].dirty_crc == crc && bios_table[i].sda == sda) {
+            bios_index = i;
+            valid = true;
+            break;
+        }
+    }
 
 #ifdef FORCE_IPL_LOAD
     // TEST ONLY
@@ -278,38 +266,6 @@ void load_ipl(bool is_running_dolphin) {
 #endif
 
     iprintf("BS2 is valid? = %d\n", valid);
-
-#ifndef FORCE_IPL_LOAD
-    // A failed check on real hardware: switch a KunaiGC's chip out of the way (see
-    // kunaigc_rom_passthrough) and read the ROM once more before falling back to /ipl.bin.
-    if (!valid && !is_running_dolphin) {
-        u32 first_word = *(u32*)bios_buffer; // the ROM's first bytes: "(C) " on a real IPL
-        u32 first_size = bs2_code_size(metadata.code_size);
-        u32 first_crc = crc;
-        // the same memory checked a second time: a different answer means something is
-        // still writing into it, rather than the read having brought in the wrong data
-        u32 first_recrc = tinf_crc32((void*)BS2_BASE_ADDR, first_size);
-
-        kunaigc_rom_passthrough();
-        __SYS_ReadROM(bios_buffer, IPL_SIZE, 0);
-        Descrambler(bios_buffer + DECRYPT_START, IPL_ROM_FONT_SJIS - DECRYPT_START);
-        memcpy(bs2, bios_buffer + BS2_CODE_OFFSET, bs2_size);
-        valid = bs2_identify(bs2_header_code_size(), &crc);
-        iprintf("BS2 is valid after re-read? = %d\n", valid);
-
-        // No /ipl.bin to fall back to: say what the two reads returned, so the halt screen
-        // tells a chip that is still answering (first bytes not "(C) ") from a damaged read.
-        if (!valid && get_file_size(bios_path) == SD_FAIL) {
-            char err_buf[255];
-            sprintf(err_buf, "Failed to find %s\n\nThe console's IPL did not read back right:\n"
-                    "  read 1: %08x size %x crc %08x %08x\n  read 2: %08x size %x crc %08x\n",
-                    bios_path, first_word, first_size, first_crc, first_recrc,
-                    *(u32*)bios_buffer, bs2_header_code_size(), crc);
-            prog_halt(err_buf);
-        }
-    }
-#endif
-
     if (!valid) {
         iprintf("FALLBACK: loading IPL from %s\n", bios_path);
         load_ipl_file();
